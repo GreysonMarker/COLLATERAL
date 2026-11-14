@@ -50,3 +50,11 @@ Strike variants travel with combat packets; confirmed strike/beam events replica
 - Production fragment shader compiled and all 13 compositions rendered through EGL with the game's actual hero mesh and silhouette mask.
 - Titan powers, head stagger, 53 regional reactions, combat/momentum, AI, health, multiplayer/codec, ordinary character physics and Titan planted-foot checks passed.
 - Live browser execution was unavailable in this environment. These are offscreen shader and simulation checks, not a MacBook frame-time benchmark. In-fight feel and performance still need device feedback.
+
+## Flowing effects update (v27)
+
+Effects-only choreography: existing poses, damage, travel and 0.31–0.44-second holds remain unchanged. Twelve saturated two-color palettes now evolve through compression, expansion and release. The compositor preserves the live scene and adds expanding curved ribbons, growing fracture lines, traveling spokes and a flowing contour around the actual victim mask. No alternating exposure or full-screen white/black inversion; a single eased brightness envelope controls entrance/exit. The continuous beam uses moving blue streams and contour energy without restarting its timeline on damage ticks.
+
+World contact effects use six pooled groups with three twisting arcs, one small core and 24 instanced shards per group. Depth testing remains enabled, geometry is shared, and inactive groups do no update work. The compositor keeps the existing two bounded RGBA8 targets and three active render passes; no extra full-scene passes or dynamic lights. Browser WebGL was unavailable in the preview environment; do not interpret automated checks as live-device visual/performance approval.
+
+References informing effects rhythm (not character-pose changes): Sony Pictures Imageworks, Spider-Man: Into the Spider-Verse (stylized FX, motion lines, graphic clarity); Mariel Cartwright, GDC 2014, Fluid and Powerful Animation within Frame Restrictions (key timing, holds, hitstop and follow-through).
