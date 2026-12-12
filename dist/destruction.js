@@ -2,6 +2,7 @@ import {desktopVisuals,pressureMaterial,vaporMap,finishSurface} from './visual-p
 import {createImpactVisuals} from './impact-visuals.js';
 import {prepareSupports,failedSupportLevel,blastOverloaded} from './building-supports.js';
 import {addPoly,addBox,floatAttribute} from './destruction-geometry.js';
+import {fractureProfiles,impactFractureKind,cellFractureKind,traceFracture} from './fracture-materials.js';
 import * as T from './vendor/three.module.js';
 export const NORMAL_DAMAGE_RADIUS=12;
 export const HEAT_DAMAGE_RADIUS=.5;
@@ -34,36 +35,74 @@ export function createDestruction(scene,world,{concrete,roofmat,mobile=false,cam
  const supportMaterial=new T.MeshStandardMaterial({color:'#555c65',roughness:.72,metalness:.45});
  const active=new Set(),dirty=new Set(),falling=[],debris=[],dust=[],waves=[],pending=[],rings=[],pressure=[];
  const stats={damagedBuildings:0,removedSections:0,collapses:0,topShears:0,topBlasts:0,secondaryImpacts:0,fractures:0,structuralBodies:0,debris:0};
- const maxDebris=mobile?1536:2048,maxDust=mobile?128:192,spawnLimit=mobile?192:320;let debrisCursor=0,dustCursor=0,spawned=0,clouds=0,clock=0;stats.debrisLimit=maxDebris;stats.dustLimit=maxDust;stats.cosmeticSkipped=0;
+ const maxDebris=mobile?1536:2048,maxDust=mobile?128:192,spawnLimit=mobile?192:320;let debrisCursor=0,dustCursor=0,spawned=0,clouds=0,clock=0;stats.debrisLimit=maxDebris;stats.dustLimit=maxDust;stats.cosmeticSkipped=0;stats.facadeBounces=0;stats.materialBursts={concrete:0,brick:0,glass:0,steel:0};
  const rubbleMaterial=new T.MeshStandardMaterial({color:0xffffff,roughness:.95,flatShading:true});
  finishSurface(rubbleMaterial,'concrete');
- let debrisMesh=new T.InstancedMesh(new T.IcosahedronGeometry(.62,0),rubbleMaterial,maxDebris);debrisMesh.instanceMatrix.setUsage(T.DynamicDrawUsage);debrisMesh.frustumCulled=false;debrisMesh.castShadow=false;debrisMesh.receiveShadow=true;debrisMesh.count=0;scene.add(debrisMesh);
+ const fragmentGeometry=new T.IcosahedronGeometry(.62,0);
+ const fragmentFinish=new T.InstancedBufferAttribute(new Float32Array(maxDebris*2),2).setUsage(T.DynamicDrawUsage);
+ fragmentGeometry.setAttribute('fragmentFinish',fragmentFinish);
+ rubbleMaterial.onBeforeCompile=shader=>{
+  shader.vertexShader='attribute vec2 fragmentFinish; varying vec2 fractureFinish;\n'+shader.vertexShader;
+  shader.vertexShader=shader.vertexShader.replace('#include <begin_vertex>','#include <begin_vertex>\nfractureFinish=fragmentFinish;');
+  shader.fragmentShader='varying vec2 fractureFinish;\n'+shader.fragmentShader;
+  shader.fragmentShader=shader.fragmentShader
+   .replace('#include <roughnessmap_fragment>','#include <roughnessmap_fragment>\nroughnessFactor=fractureFinish.x;')
+   .replace('#include <metalnessmap_fragment>','#include <metalnessmap_fragment>\nmetalnessFactor=fractureFinish.y;');
+ };
+ rubbleMaterial.customProgramCacheKey=()=> 'citywide-fracture-finish-v1';
+ let debrisMesh=new T.InstancedMesh(fragmentGeometry,rubbleMaterial,maxDebris);debrisMesh.instanceMatrix.setUsage(T.DynamicDrawUsage);debrisMesh.frustumCulled=false;debrisMesh.castShadow=false;debrisMesh.receiveShadow=true;debrisMesh.count=0;scene.add(debrisMesh);
  // One soft sprite batch, no transparent spheres or per-particle draw calls.
  const pixels=new Uint8Array(64*64*4);for(let y=0;y<64;y++)for(let x=0;x<64;x++){const dx=(x-31.5)/31.5,dy=(y-31.5)/31.5,r=Math.sqrt(dx*dx+dy*dy),grain=.83+.17*Math.sin(x*.61+Math.sin(y*.48)*2);const i=(y*64+x)*4;pixels[i]=pixels[i+1]=pixels[i+2]=255;pixels[i+3]=Math.max(0,1-r)**2*grain*255;}
  const texture=new T.DataTexture(pixels,64,64);texture.needsUpdate=true;texture.magFilter=texture.minFilter=T.LinearFilter;
- const dustMat=new T.MeshBasicMaterial({color:'#b1aaa0',map:mobile?texture:vaporMap(),transparent:true,opacity:.52,depthWrite:false});
+ const dustMat=new T.MeshBasicMaterial({color:'#ffffff',map:mobile?texture:vaporMap(),transparent:true,opacity:.52,depthWrite:false});
  dustMat.onBeforeCompile=shader=>{shader.vertexShader='attribute float particleAlpha;varying float vParticleAlpha;\n'+shader.vertexShader;shader.vertexShader=shader.vertexShader.replace('#include <begin_vertex>','#include <begin_vertex>\nvParticleAlpha=particleAlpha;');shader.fragmentShader='varying float vParticleAlpha;\n'+shader.fragmentShader;shader.fragmentShader=shader.fragmentShader.replace('#include <color_fragment>','#include <color_fragment>\ndiffuseColor.a*=vParticleAlpha;');};dustMat.customProgramCacheKey=()=> 'meridian-soft-dust-v1';
  const dustGeometry=new T.PlaneGeometry(1,1);let dustAlpha=new T.InstancedBufferAttribute(new Float32Array(maxDust),1);dustAlpha.setUsage(T.DynamicDrawUsage);dustGeometry.setAttribute('particleAlpha',dustAlpha);
  let dustMesh=new T.InstancedMesh(dustGeometry,dustMat,maxDust);dustMesh.frustumCulled=false;dustMesh.count=0;scene.add(dustMesh);
 
- const spinStep=new T.Quaternion();
- const dummy=new T.Object3D(),fragmentColors=['#a5a29a','#777a7b','#c0bcb2','#6696aa','#a0c8ce'].map(c=>new T.Color(c));
- function spawn(point,velocity,size=1,glass=false){
+ const spinStep=new T.Quaternion(),dummy=new T.Object3D();
+ const surfaces=Object.fromEntries(Object.entries(fractureProfiles).map(([name,p])=>[name,
+  {...p,colors:p.colors.map(c=>new T.Color(c)),dust:new T.Color(p.dust)}
+ ]));
+ const fragmentStart=new T.Vector3(),fragmentEnd=new T.Vector3(),fractureQuery=new Set();
+ const fractureContact={normal:new T.Vector3(),point:new T.Vector3()};
+ const facadeChecks=mobile?8:20;
+ function spawn(point,velocity,size=1,kind='concrete',building=null){
   if(spawned>=spawnLimit){stats.cosmeticSkipped++;return null;}spawned++;
   const index=debris.length<maxDebris?debris.length:debrisCursor++%maxDebris;
   let piece=debris[index];if(!piece)piece=debris[index]={p:new T.Vector3(),v:new T.Vector3(),q:new T.Quaternion(),axis:new T.Vector3(),size:new T.Vector3()};
-  piece.p.copy(point);piece.v.copy(velocity);piece.axis.set(Math.random()-.5,Math.random()-.5,Math.random()-.5).normalize();piece.q.setFromAxisAngle(piece.axis,Math.random()*6.28);piece.spin=2+Math.random()*7;
-  piece.size.set(size*(.6+Math.random()*.8),glass?.035+size*.045:size*(.3+Math.random()*.5),size*(.4+Math.random()*.9));piece.age=0;piece.rest=false;piece.glass=glass;piece.color=glass?fragmentColors[3+Math.floor(Math.random()*2)]:fragmentColors[Math.floor(Math.random()*3)];
-  dummy.position.copy(piece.p);dummy.quaternion.copy(piece.q);dummy.scale.copy(piece.size);dummy.updateMatrix();debrisMesh.setMatrixAt(index,dummy.matrix);debrisMesh.setColorAt(index,piece.color);debrisMesh.count=debris.length;debrisMesh.instanceMatrix.needsUpdate=true;debrisMesh.instanceColor.needsUpdate=true;stats.debris=debris.length;return piece;
+  const p=surfaces[kind]||surfaces.concrete;
+  const random=Math.random;
+  piece.p.copy(point);piece.v.copy(velocity);piece.axis.set(random()-.5,random()-.5,random()-.5).normalize();piece.q.setFromAxisAngle(piece.axis,random()*6.28);
+  piece.spin=p.spin*(.35+random()*.95);
+  if(kind==='glass')piece.size.set(size*(.65+random()*.70),.018+size*.047,size*(.58+random()*.76));
+  else if(kind==='steel')piece.size.set(size*(1.1+random()*1.6),size*(.09+random()*.15),size*(.32+random()*.48));
+  else piece.size.set(size*(.6+random()*.8),size*(.37+random()*.50),size*(.53+random()*.77));
+  piece.age=0;piece.rest=false;piece.surface=p;piece.building=building;piece.color=p.colors[Math.floor(random()*p.colors.length)];
+  piece.collisionRadius=Math.max(.08,Math.min(.75,.36*size));piece.facadeCollision=kind!=='glass'&&size>=.95;
+  dummy.position.copy(piece.p);dummy.quaternion.copy(piece.q);dummy.scale.copy(piece.size);dummy.updateMatrix();debrisMesh.setMatrixAt(index,dummy.matrix);debrisMesh.setColorAt(index,piece.color);fragmentFinish.setXY(index,...p.finish);fragmentFinish.needsUpdate=true;debrisMesh.count=debris.length;debrisMesh.instanceMatrix.needsUpdate=true;debrisMesh.instanceColor.needsUpdate=true;stats.debris=debris.length;return piece;
  }
- function cloud(p,scale=1,velocity=null,lifetime=null,opacity=1){
+ function cloud(p,scale=1,velocity=null,lifetime=null,opacity=1,color=surfaces.concrete.dust){
   if(clouds>=24){stats.cosmeticSkipped++;return;}clouds++;const index=dust.length<maxDust?dust.length:dustCursor++%maxDust;
   let d=dust[index];if(!d)d=dust[index]={p:new T.Vector3(),v:new T.Vector3()};d.p.copy(p);if(velocity)d.v.copy(velocity).multiplyScalar(.07);else d.v.set(0,0,0);
-  d.opacity=opacity;d.scale=Math.min(lifetime?126:14,Math.max(1,scale));d.age=0;d.life=lifetime??(1.6+Math.random()*.9);d.rotation=Math.random()*6.28;
+  d.color=color;d.opacity=opacity;d.scale=Math.min(lifetime?126:14,Math.max(1,scale));d.age=0;d.life=lifetime??(1.6+Math.random()*.9);d.rotation=Math.random()*6.28;
  }
- function burst(point,velocity,count=65,spread=2){audio?.destruction(point);const allowed=Math.min(count,spawnLimit-spawned);stats.cosmeticSkipped+=count-allowed;for(let i=0;i<allowed;i++){const offset=new T.Vector3(Math.random()-.5,Math.random()-.5,Math.random()-.5).multiplyScalar(spread),v=offset.clone().normalize().multiplyScalar(4+Math.random()*13).addScaledVector(velocity,.10+Math.random()*.16);v.y+=Math.random()*6;spawn(point.clone().add(offset),v,.3+Math.random()**1.4*1.8,i%7===0);}for(let i=0;i<2;i++)cloud(point.clone().add(new T.Vector3(Math.random()-.5,Math.random()-.5,Math.random()-.5).multiplyScalar(spread)),spread*.8+2,velocity);}
+ function burst(point,velocity,count=65,spread=2,kind='concrete',building=null){
+  const p=surfaces[kind]||surfaces.concrete;stats.materialBursts[Object.hasOwn(surfaces,kind)?kind:'concrete']++;
+  audio?.destruction(point,false,kind);
+  const requested=Math.round(count*p.shards),allowed=Math.min(requested,spawnLimit-spawned);stats.cosmeticSkipped+=requested-allowed;
+  for(let i=0;i<allowed;i++){
+   const offset=new T.Vector3(Math.random()-.5,Math.random()-.5,Math.random()-.5).multiplyScalar(spread);
+   const v=offset.clone().normalize().multiplyScalar((4+Math.random()*13)*p.spread).addScaledVector(velocity,.10+Math.random()*.16);v.y+=Math.random()*6;
+   const material=kind==='glass'&&i%6===0?'steel':kind;
+   spawn(point.clone().add(offset),v,(.3+Math.random()**1.4*1.8)*(kind==='glass'?.68:1),material,building);
+  }
+  for(let i=0;i<(kind==='glass'||kind==='steel'?1:2);i++)cloud(point.clone().add(new T.Vector3(Math.random()-.5,Math.random()-.5,Math.random()-.5).multiplyScalar(spread)),spread*(kind==='glass'?.45:.8)+2,velocity,kind==='glass'?.73:null,kind==='glass'?.29:kind==='steel'?.50:1,p.dust);
+ }
+ function buildingBurst(building,point,velocity,count,spread,material){
+  burst(point,velocity,count,spread,material||impactFractureKind(building,point),building);
+ }
  function roadBurst(point,direction,radius){
-  for(let i=0;i<8;i++){const angle=i*2.399,offset=new T.Vector3(Math.cos(angle),0,Math.sin(angle)).multiplyScalar(radius*(.18+Math.random()*.50)),p=point.clone().add(offset);p.y=world.ground(p.x,p.z)+.8;const v=direction.clone().multiplyScalar(18+Math.random()*24);v.y=15+Math.random()*18;const piece=spawn(p,v,2+Math.random()*2,false);if(!piece)continue;piece.size.set(2+Math.random()*4,.35+Math.random()*.85,1.5+Math.random()*3);piece.color=new T.Color(i%3===0?'#aaa396':'#414958');}
+  for(let i=0;i<8;i++){const angle=i*2.399,offset=new T.Vector3(Math.cos(angle),0,Math.sin(angle)).multiplyScalar(radius*(.18+Math.random()*.50)),p=point.clone().add(offset);p.y=world.ground(p.x,p.z)+.8;const v=direction.clone().multiplyScalar(18+Math.random()*24);v.y=15+Math.random()*18;const piece=spawn(p,v,2+Math.random()*2);if(!piece)continue;piece.size.set(2+Math.random()*4,.35+Math.random()*.85,1.5+Math.random()*3);piece.color=new T.Color(i%3===0?'#aaa396':'#414958');}
  }
  const prepared=new Map(),urgent=new Map(),visualJobs=[];
  function* prepare(b){
@@ -117,7 +156,8 @@ export function createDestruction(scene,world,{concrete,roofmat,mobile=false,cam
  function* registerParts(b){let n=0;for(const c of b.cells.values())for(const part of c.parts){part.disabled=true;world.addStatic(part);if(++n%32===0)yield;}}
  function servicePreparation(b,deadline){let job=prepared.get(b);if(!job){job={iterator:prepare(b),done:false};prepared.set(b,job);}let units=0;while(!job.done&&units++<80&&performance.now()<deadline)job.done=job.iterator.next().done;if(job.done&&!job.registered){job.registration??=registerParts(b);while(!job.registered&&units++<80&&performance.now()<deadline)job.registered=job.registration.next().done;}return job.done&&job.registered;}
 
- function contactCut(b,point,velocity,profile){const d=velocity.clone().normalize();b.pendingCuts??=[];if(b.pendingCuts.length<32)b.pendingCuts.push({p:point.clone(),d,radius:profile.radius+CELL*.65,depth:profile.depth+CELL});}
+ function addPendingCut(b,cut){b.pendingCuts??=[];if(b.pendingCuts.length<32)b.pendingCuts.push(cut);}
+ function contactCut(b,point,velocity,profile){addPendingCut(b,{p:point.clone(),d:velocity.clone().normalize(),radius:profile.radius+CELL*.65,depth:profile.depth+CELL});}
  let preparationClock=1,preparationTargets=[];
  function prepareNearby(dt,position,velocity,buildings){
   preparationClock+=dt;
@@ -174,7 +214,7 @@ export function createDestruction(scene,world,{concrete,roofmat,mobile=false,cam
   const cells=[...b.cells.values()].filter(c=>!c.removed&&c.center.y>=level);if(!cells.length)return;
   const center=new T.Vector3(b.x,level+b.height*.08,b.z),width=Math.max(b.bounds.max.x-b.bounds.min.x,b.bounds.max.z-b.bounds.min.z);
   for(const c of cells)remove(b,c);
-  const stride=Math.max(1,Math.floor(cells.length/65));for(let i=0;i<cells.length;i+=stride){const c=cells[i],radial=c.center.clone().sub(center);radial.y=Math.abs(radial.y)*.3+width*.15;radial.normalize().multiplyScalar(18+Math.random()*24).addScaledVector(velocity,.055);spawn(c.center,radial,.45+Math.random()*1.2,i%3===0);}
+  const stride=Math.max(1,Math.floor(cells.length/65));for(let i=0;i<cells.length;i+=stride){const c=cells[i],radial=c.center.clone().sub(center);radial.y=Math.abs(radial.y)*.3+width*.15;radial.normalize().multiplyScalar(18+Math.random()*24).addScaledVector(velocity,.055);spawn(c.center,radial,.45+Math.random()*1.2,cellFractureKind(c),b);}
   visualShockwave(center,width*.9);visualShockwave(center,width*.7,velocity);for(let i=0;i<6;i++)cloud(center.clone().add(new T.Vector3(Math.random()-.5,Math.random()-.5,Math.random()-.5).multiplyScalar(width*.65)),width*.3,velocity);
   b.pending=false;stats.topBlasts++;stats.topShears++;
  }
@@ -253,16 +293,16 @@ export function createDestruction(scene,world,{concrete,roofmat,mobile=false,cam
   if(Number.isFinite(b.collapseLevel)){impactVisuals.collapse(b,b.collapseLevel,0,true);b.collapseStart=null;}
   b.falling=![...b.cells.values()].some(c=>!c.removed&&c.parts.length);stats.collapses++;audio?.destruction({x:b.x,y:level,z:b.z},true);
  }
- function strike(b,point,velocity,profile){
+ function strike(b,point,velocity,profile,shown=false){
   if(b.falling)return false;
   impactVisuals.cut(b,point,velocity.clone().normalize(),profile.radius+CELL*.65,profile.depth+CELL);stats.immediateCuts=(stats.immediateCuts||0)+1;
-  if(!activate(b)){const p=point.clone(),v=velocity.clone();contactCut(b,p,v,profile);defer(b,()=>strike(b,p,v,profile));burst(point,velocity,profile.fast>.5?95:55,Math.min(10,profile.radius));return true;}const direction=velocity.clone().normalize(),changed=[];
+  if(!activate(b)){const p=point.clone(),v=velocity.clone();contactCut(b,p,v,profile);defer(b,()=>strike(b,p,v,profile,true));if(!shown)buildingBurst(b,point,velocity,profile.fast>.5?95:55,Math.min(10,profile.radius),profile.material);return true;}const direction=velocity.clone().normalize(),changed=[];
   for(const c of b.cells.values()){
    if(c.removed)continue;const dx=c.center.x-point.x,dy=c.center.y-point.y,dz=c.center.z-point.z,along=dx*direction.x+dy*direction.y+dz*direction.z;if(along< -CELL||along>profile.depth+CELL)continue;
    const px=dx-direction.x*along,py=dy-direction.y*along,pz=dz-direction.z*along;if(px*px+py*py+pz*pz>(profile.radius+CELL*.65)**2)continue;remove(b,c);changed.push(c);
   }
   if(!changed.length)return false;
-  burst(point,velocity,profile.fast>.5?95:55,Math.min(8,profile.radius*1.3));
+  if(!shown)buildingBurst(b,point,velocity,profile.fast>.5?95:55,Math.min(8,profile.radius*1.3),profile.material);
 
   assessSupports(b,velocity);
   return true;
@@ -285,7 +325,7 @@ export function createDestruction(scene,world,{concrete,roofmat,mobile=false,cam
    // Visual and collision openings are immediate; large fracture meshes use
    // the existing time-budgeted preparation/geometry queues.
    impactVisuals.cut(b,origin,dir,radius,radius,-1,-radius);
-   b.pendingCuts??=[];b.pendingCuts.push({sphere:true,p:origin.clone(),radius});
+   addPendingCut(b,{sphere:true,p:origin.clone(),radius,grid:true});
    defer(b,()=>punch(b,point,dir,'serious',shape));
   }
   return affected;
@@ -302,22 +342,32 @@ export function createDestruction(scene,world,{concrete,roofmat,mobile=false,cam
   const top=Math.max(...b.solids.map(s=>s.y2)),bottom=Math.min(...b.solids.map(s=>s.y1));
   const point=position.clone().add(contact.offset).addScaledVector(contact.normal,-.28);
   const profile=damageProfile(speed,closing/Math.max(.001,speed),powered,(point.y-bottom)/(top-bottom));if(!profile.destructive)return null;
-  if(profile.topOnly&&profile.severe&&!b.falling){impactVisuals.cut(b,new T.Vector3(b.x,bottom+(top-bottom)*.8,b.z),new T.Vector3(0,1,0),Math.max(...b.solids.map(s=>Math.hypot(s.x2-s.x1,s.z2-s.z1))),top-bottom,0,0);if(activate(b))topBlast(b,velocity,point.y);else{const v=velocity.clone(),y=point.y;contactCut(b,point,v,profile);defer(b,()=>{activate(b);topBlast(b,v,y);});burst(point,velocity,95,10);}velocity.multiplyScalar(profile.retention);return {pass:true};}
+  profile.material=impactFractureKind(b,point,contact.solid);
+  if(profile.topOnly&&profile.severe&&!b.falling){impactVisuals.cut(b,new T.Vector3(b.x,bottom+(top-bottom)*.8,b.z),new T.Vector3(0,1,0),Math.max(...b.solids.map(s=>Math.hypot(s.x2-s.x1,s.z2-s.z1))),top-bottom,0,0);if(activate(b))topBlast(b,velocity,point.y);else{const v=velocity.clone(),y=point.y;contactCut(b,point,v,profile);defer(b,()=>{activate(b);topBlast(b,v,y);});buildingBurst(b,point,velocity,95,10,profile.material);}velocity.multiplyScalar(profile.retention);return {pass:true};}
   if(!strike(b,point,velocity,profile))return null;
   if(profile.fast>.5&&!profile.graze){if(rings.length<6){const ring=new T.Mesh(new T.RingGeometry(.82,1,40),pressureMaterial('#c8e4ef'));ring.position.copy(point);ring.quaternion.setFromUnitVectors(new T.Vector3(0,0,1),velocity.clone().normalize());scene.add(ring);rings.push({mesh:ring,age:0,radius:profile.radius});}waves.push({b,p:point.clone(),v:velocity.clone(),profile:{...profile,severe:false,radius:profile.radius*1.45,depth:profile.depth*1.3},delay:.08});}
   // Direct breakthroughs retain momentum. A graze still uses the ordinary
   // collision response, which strips inward velocity while preserving the slide.
   velocity.multiplyScalar(profile.retention);return {pass:!profile.graze};
  }
- function punch(b,point,direction,kind,cone=null){
-  if(!b.falling){const shape=cone||{origin:point,reach:337.5,width:10.5,spread:12/337.5};if(kind==='serious')impactVisuals.cut(b,shape.origin,direction,shape.width,shape.reach,shape.sphere?-1:shape.spread,shape.sphere?-shape.width:0);else impactVisuals.cut(b,point,direction,(kind==='quick'?1.5:NORMAL_DAMAGE_RADIUS)+CELL*.65,(kind==='quick'?4:32)+CELL);if(!b.active)burst(point,direction.clone().multiplyScalar(kind==='quick'?40:150),kind==='quick'?35:80,kind==='quick'?3:9);}
-  if(!b.active&&!activate(b)){const p=point.clone(),d=direction.clone(),shape=cone?{...cone,origin:cone.origin.clone()}:null;if(kind!=='serious')contactCut(b,p,d,{radius:kind==='quick'?1.5:NORMAL_DAMAGE_RADIUS,depth:kind==='quick'?4:32});else if(shape?.sphere){b.pendingCuts??=[];b.pendingCuts.push({sphere:true,p:shape.origin.clone(),radius:shape.width});}defer(b,()=>punch(b,p,d,kind,shape));return;}
-  if(b.falling)return;
-  const velocity=direction.clone().multiplyScalar(kind==='quick'?40:150);
-  if(kind!=='serious'){strike(b,point,velocity,{destructive:true,graze:false,fast:kind==='quick'?0:1,severe:kind==='normal',topOnly:false,radius:kind==='quick'?1.5:NORMAL_DAMAGE_RADIUS,depth:kind==='quick'?4:32});return;}
-  // Cut only the force cone out of the facade; support loss drives the collapse.
-  activate(b);const removed=[];
+ function punch(b,point,direction,kind,cone=null,shown=false){
+  if(b.falling||direction.lengthSq()<.001)return;
   const shape=cone||{origin:point,reach:337.5,width:10.5,spread:12/337.5};
+  if(kind!=='serious'){
+   strike(b,point,direction.clone().multiplyScalar(kind==='quick'?40:150),{destructive:true,graze:false,
+    fast:kind==='quick'?0:1,severe:kind==='normal',topOnly:false,radius:kind==='quick'?1.5:NORMAL_DAMAGE_RADIUS,depth:kind==='quick'?4:32},shown);
+   return;
+  }
+  impactVisuals.cut(b,shape.origin,direction,shape.width,shape.reach,shape.sphere?-1:shape.spread,shape.sphere?-shape.width:0);
+  const velocity=direction.clone().multiplyScalar(150);
+  if(!activate(b)){
+   const p=point.clone(),d=direction.clone(),copy={...shape,origin:shape.origin.clone()};
+   addPendingCut(b,{sphere:!!shape.sphere,p:copy.origin,d,radius:shape.width,depth:shape.reach,spread:shape.spread||0,near:0,grid:true});
+   if(!shown)buildingBurst(b,point,velocity,80,9);
+   defer(b,()=>punch(b,p,d,kind,copy,true));return;
+  }
+  // Cut only the force cone out of the facade; support loss drives the collapse.
+  const removed=[];
   for(const c of b.cells.values()){
    if(c.removed)continue;const delta=c.center.clone().sub(shape.origin),along=delta.dot(direction);
    if(shape.sphere){if(delta.lengthSq()>shape.width*shape.width)continue;}else{if(along<0||along>shape.reach)continue;
@@ -336,7 +386,7 @@ export function createDestruction(scene,world,{concrete,roofmat,mobile=false,cam
    falling.push({mesh,building:b,cells:group,sourceCenter:center.clone(),v,axis,spin:.4+Math.random()*.6,age:0,radius:size.length()*.5,halfHeight:size.y*.5,halfSize:size.clone().multiplyScalar(.5),emitters:[],nextEmit:0,groundDust:false});
   }
   })());
-  burst(point,velocity,24,8);
+  if(!shown)buildingBurst(b,point,velocity,44,8);
   assessSupports(b,velocity);
  }
  // Heat now removes the same pre-divided cells as a Normal punch. No repeated
@@ -357,16 +407,41 @@ export function createDestruction(scene,world,{concrete,roofmat,mobile=false,cam
   }
   targets.sort((a,b)=>a.distance-b.distance);let hits=0,processed=0;
   for(const {b,at} of targets){
-   if(processed>=1)break;impactVisuals.cut(b,origin,dir,radius+CELL*.65,reach,0,0);const wasActive=b.active;if(!activate(b)){if(!urgent.has(b)){const o=origin.clone(),d=direction.clone();defer(b,()=>heat(o,d,reach,radius));}continue;}b.lastHeat={o:origin.clone(),end:end.clone(),radius};let removed=0;
-   const limit=(radius+CELL*.65)**2;
-   for(const c of b.cells.values()){if(c.removed)continue;const dx=c.center.x-origin.x,dy=c.center.y-origin.y,dz=c.center.z-origin.z,along=dx*dir.x+dy*dir.y+dz*dir.z;
-    if(along<0||along>reach||dx*dx+dy*dy+dz*dz-along*along>limit)continue;remove(b,c);removed++;
+   if(processed>=1)break;
+   const wasActive=b.active;
+   if(!activate(b)){
+    if(!urgent.has(b)){
+     const o=origin.clone(),d=dir.clone(),edge=end.clone();
+     impactVisuals.cut(b,o,d,radius+CELL*.65,reach,0,0);
+     addPendingCut(b,{p:o,d,radius:radius+CELL*.65,depth:reach,near:0,grid:true});
+     defer(b,()=>cutHeat(b,at,o,d,edge,reach,radius));
+    }
+    continue;
    }
+   const removed=cutHeat(b,at,origin,dir,end,reach,radius);
    if(removed||!wasActive)processed++;
-   if(removed){hits++;burst(at,dir.clone().multiplyScalar(radius>1?80:3),radius>1?36:12,Math.min(14.7,radius));assessSupports(b,new T.Vector3());}
+   if(removed)hits++;
   }
   stats.heatBuildingsProcessed=processed;stats.heatRadius=radius;
-  if(hits){stats.heatCuts=(stats.heatCuts||0)+hits;}return hits;
+  return hits;
+ }
+ function cutHeat(b,at,origin,dir,end,reach,radius){
+  if(b.falling)return 0;
+  impactVisuals.cut(b,origin,dir,radius+CELL*.65,reach,0,0);
+  b.lastHeat={o:origin.clone(),end:end.clone(),radius};let removed=0;
+  const limit=(radius+CELL*.65)**2;
+  for(const c of b.cells.values()){
+   if(c.removed)continue;
+   const dx=c.center.x-origin.x,dy=c.center.y-origin.y,dz=c.center.z-origin.z,along=dx*dir.x+dy*dir.y+dz*dir.z;
+   if(along<0||along>reach||dx*dx+dy*dy+dz*dz-along*along>limit)continue;
+   remove(b,c);removed++;
+  }
+  if(removed){
+   buildingBurst(b,at,dir.clone().multiplyScalar(radius>1?80:3),radius>1?36:12,Math.min(14.7,radius));
+   assessSupports(b,new T.Vector3());
+   stats.heatCuts=(stats.heatCuts||0)+1;
+  }
+  return removed;
  }
  // Falling meshes retain their tumble/dust lifecycle, but cannot obstruct movement.
  world.setHeroSections([]);
@@ -391,7 +466,7 @@ export function createDestruction(scene,world,{concrete,roofmat,mobile=false,cam
   // A bounded visual tumble replaces the expensive all-pairs rigid-body solver.
   // These sections are effects: gravity, drift and spin, then cleanup below ground.
   for(let i=falling.length-1;i>=0;i--){const f=falling[i];f.age+=dt;f.v.y-=18*dt;f.v.x*=Math.exp(-.18*dt);f.v.z*=Math.exp(-.18*dt);f.mesh.position.addScaledVector(f.v,dt);f.mesh.quaternion.premultiply(spinStep.setFromAxisAngle(f.axis,f.spin*dt));
-   if(f.age>=f.nextEmit&&f.age<1.6&&f.emitters.length){f.nextEmit=f.age+.35;for(let n=0;n<2;n++){const local=f.emitters[Math.floor(Math.random()*f.emitters.length)],point=local.clone().applyQuaternion(f.mesh.quaternion).add(f.mesh.position);spawn(point,f.v.clone().multiplyScalar(.45).add(local.clone().normalize().multiplyScalar(4)),.15+Math.random()*.65,n===0);}}
+   if(f.age>=f.nextEmit&&f.age<1.6&&f.emitters.length){f.nextEmit=f.age+.35;for(let n=0;n<2;n++){const local=f.emitters[Math.floor(Math.random()*f.emitters.length)],point=local.clone().applyQuaternion(f.mesh.quaternion).add(f.mesh.position);spawn(point,f.v.clone().multiplyScalar(.45).add(local.clone().normalize().multiplyScalar(4)),.15+Math.random()*.65,n===0?'glass':'concrete',f.building);}}
    const floor=world.ground(f.mesh.position.x,f.mesh.position.z);if(!f.groundDust&&f.mesh.position.y-f.halfHeight<floor){f.groundDust=true;for(let n=0;n<3;n++)cloud(new T.Vector3(f.mesh.position.x+(Math.random()-.5)*10,floor+1,f.mesh.position.z+(Math.random()-.5)*10),4+Math.random()*3);}
    // Keep solid silhouettes until the complete tumbling section is below ground.
    if(f.mesh.position.y+f.radius<-.5){dispose(f.mesh);falling.splice(i,1);}}
@@ -405,12 +480,38 @@ export function createDestruction(scene,world,{concrete,roofmat,mobile=false,cam
   stats.pendingVisualJobs=visualJobs.length;
   if(!visualJobs.length&&!urgent.size&&!pending.length&&!dirty.size)for(const b of active)if(impactVisuals.has(b))impactVisuals.retire(b);
   stats.pendingRenderBands=[...dirty].reduce((n,b)=>n+b.dirtyBands.size,0);stats.rebuildMs=performance.now()-rebuildStart;stats.rebuildPeakMs=Math.max(stats.rebuildPeakMs||0,stats.rebuildMs);
-  let live=0;for(const d of debris){d.age+=dt;if(d.age<=7)debris[live++]=d;}debris.length=live;
-  for(let i=0;i<debris.length;i++){const d=debris[i];if(!d.rest){d.v.y-=24*dt;d.p.addScaledVector(d.v,dt);const ground=world.ground(d.p.x,d.p.z)+d.size.length()*.5;if(d.p.y<ground){d.p.y=ground;d.v.y=Math.abs(d.v.y)*.15;d.v.x*=.55;d.v.z*=.55;if(d.v.length()<1.8)d.rest=true;}d.v.x*=Math.exp(-dt*(d.glass?.65:.12));d.v.z*=Math.exp(-dt*(d.glass?.65:.12));d.q.multiply(spinStep.setFromAxisAngle(d.axis,d.spin*dt));}
-   dummy.position.copy(d.p);dummy.quaternion.copy(d.q);dummy.scale.copy(d.size).multiplyScalar(d.age>5?(7-d.age)/2:1);dummy.updateMatrix();debrisMesh.setMatrixAt(i,dummy.matrix);debrisMesh.setColorAt(i,d.color);
-  }debrisMesh.count=debris.length;upload(debrisMesh.instanceMatrix,debris.length*16);if(debrisMesh.instanceColor)upload(debrisMesh.instanceColor,debris.length*3);stats.debris=debris.length;
+  let live=0;for(const d of debris){d.age+=dt;if(d.age<=d.surface.life)debris[live++]=d;}debris.length=live;
+  let queries=0,nearLimit=mobile?85:145;
+  for(let i=0;i<debris.length;i++){
+   const d=debris[i],p=d.surface;
+   if(!d.rest){
+    d.v.y-=24*dt;
+    if(d.facadeCollision&&queries<facadeChecks&&d.age<2.6&&d.v.lengthSq()>16&&
+       player&&d.p.distanceToSquared(player)<nearLimit*nearLimit&&typeof world.nearbyBounds==='function'){
+     queries++;fragmentStart.copy(d.p);fragmentEnd.copy(d.p).addScaledVector(d.v,dt);
+     if(traceFracture(world,fragmentStart,fragmentEnd,d.collisionRadius,d.age<.23?d.building:null,fractureContact,fractureQuery)){
+      const n=fractureContact.normal,closing=d.v.dot(n);
+      d.p.lerp(fragmentEnd,fractureContact.fraction).addScaledVector(n,.02);
+      if(closing<0)d.v.addScaledVector(n,-closing*(1+p.bounce)).multiplyScalar(.80);
+      d.spin*=.70;stats.facadeBounces++;
+     }else d.p.copy(fragmentEnd);
+    }else d.p.addScaledVector(d.v,dt);
+    const ground=world.ground(d.p.x,d.p.z)+Math.max(.035,
+     p===surfaces.glass?d.size.y*.52:Math.min(d.size.x,d.size.z)*.31);
+    if(d.p.y<ground){d.p.y=ground;d.v.y=d.v.y<0?-d.v.y*p.bounce:d.v.y;
+     d.v.x*=p.slide;d.v.z*=p.slide;d.spin*=.50;if(d.v.lengthSq()<3.24)d.rest=true;}
+    const drag=Math.exp(-dt*p.drag);d.v.x*=drag;d.v.z*=drag;
+    d.q.multiply(spinStep.setFromAxisAngle(d.axis,d.spin*dt));
+   }
+   dummy.position.copy(d.p);dummy.quaternion.copy(d.q);
+   dummy.scale.copy(d.size).multiplyScalar(Math.min(1,(p.life-d.age)/1.25));
+   dummy.updateMatrix();debrisMesh.setMatrixAt(i,dummy.matrix);debrisMesh.setColorAt(i,d.color);fragmentFinish.setXY(i,p.finish[0],p.finish[1]);
+  }
+  stats.debrisFacadeChecks=queries;
+  debrisMesh.count=debris.length;upload(debrisMesh.instanceMatrix,debris.length*16);upload(fragmentFinish,debris.length*2);
+  if(debrisMesh.instanceColor)upload(debrisMesh.instanceColor,debris.length*3);stats.debris=debris.length;
   live=0;for(const d of dust){d.age+=dt;if(d.age<=d.life)dust[live++]=d;}dust.length=live;
-  for(let i=0;i<dust.length;i++){const d=dust[i];d.v.multiplyScalar(Math.exp(-1.2*dt));d.p.addScaledVector(d.v,dt);d.p.y+=dt*1.6;dummy.position.copy(d.p);if(camera)dummy.quaternion.copy(camera.quaternion);else dummy.quaternion.identity();dummy.rotateZ(d.rotation);dummy.scale.setScalar(d.scale*(.6+d.age*.8));dummy.updateMatrix();dustMesh.setMatrixAt(i,dummy.matrix);dustAlpha.setX(i,d.opacity*Math.min(1,d.age*12)*(1-d.age/d.life));}dustMesh.count=dust.length;upload(dustMesh.instanceMatrix,dust.length*16);upload(dustAlpha,dust.length);stats.dust=dust.length;
+  for(let i=0;i<dust.length;i++){const d=dust[i];d.v.multiplyScalar(Math.exp(-1.2*dt));d.p.addScaledVector(d.v,dt);d.p.y+=dt*1.6;dummy.position.copy(d.p);if(camera)dummy.quaternion.copy(camera.quaternion);else dummy.quaternion.identity();dummy.rotateZ(d.rotation);dummy.scale.setScalar(d.scale*(.6+d.age*.8));dummy.updateMatrix();dustMesh.setMatrixAt(i,dummy.matrix);dustMesh.setColorAt(i,d.color);dustAlpha.setX(i,d.opacity*Math.min(1,d.age*12)*(1-d.age/d.life));}dustMesh.count=dust.length;upload(dustMesh.instanceMatrix,dust.length*16);upload(dustAlpha,dust.length);if(dustMesh.instanceColor)upload(dustMesh.instanceColor,dust.length*3);stats.dust=dust.length;
 
  }
  function upload(attribute,count){attribute.clearUpdateRanges();if(count){attribute.addUpdateRange(0,count);attribute.needsUpdate=true;}}
@@ -421,7 +522,8 @@ export function createDestruction(scene,world,{concrete,roofmat,mobile=false,cam
   for(const r of rings){r.mesh.material.dispose();dispose(r.mesh);}rings.length=0;
   for(const b of [...active])restore(b);
   spawned=clouds=debrisCursor=dustCursor=0;debris.length=dust.length=0;debrisMesh.count=dustMesh.count=0;
-  stats.activeBuildings=stats.visualSections=stats.debris=stats.dust=0;
+  stats.activeBuildings=stats.visualSections=stats.debris=stats.dust=stats.debrisFacadeChecks=stats.facadeBounces=0;
+  for(const material of Object.keys(stats.materialBursts))stats.materialBursts[material]=0;
  }
  return {prepareNearby,reset,hit,heat,update,stats,burst,shockwave,radialBlast,punch,punchFalling,roadBurst,plume:(p,size,v)=>cloud(p,Math.min(7,size*.06),v,1.4,.25)};
 }

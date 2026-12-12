@@ -46,7 +46,16 @@ export function createGameAudio({contextFactory=()=>new (globalThis.AudioContext
   sound({noise:true,filter:'highpass',cutoff:1900,duration:.045,gain:.08,action:'parry',priority:true});
  }
  function boost(){playImpact('boost',1,null,true);}
- function destruction(point,severe=false){if(!context)return;const key=severe?'collapse':'debris',now=context.currentTime;if(now-(lastEvent.get(key)??-10)<(severe?.5:.14))return;lastEvent.set(key,now);playImpact(key,severe?.8:.4,point);}
+ function destruction(point,severe=false,material='concrete'){
+  if(!context)return;
+  const key=severe?'collapse':'debris',now=context.currentTime;
+  if(now-(lastEvent.get(key)??-10)<(severe?.5:.14))return;
+  lastEvent.set(key,now);playImpact(key,severe?.8:material==='glass'?.15:.39,point);
+  if(severe)return;
+  if(material==='glass')sound({noise:true,filter:'highpass',cutoff:3100,duration:.13,gain:.18,point,action:'debris'});
+  else if(material==='steel')sound({frequency:590,end:405,duration:.19,gain:.14,cutoff:1800,point,action:'debris'});
+  else if(material==='brick')sound({noise:true,filter:'bandpass',cutoff:950,duration:.095,gain:.14,point,action:'debris'});
+ }
  function update(dt,{position,yaw=0,speed=0,flying=false,fast=false,grounded=true,vertical=0,heat=false,heatContact=false,punch=null}={}){
   if(position)Object.assign(listener,{x:position.x,y:position.y,z:position.z,yaw});if(!context||context.state!=='running'||hidden)return;
   const t=context.currentTime,set=(loop,gain)=>loop.gain.gain.setTargetAtTime(gain,t,.07),ratio=Math.min(1,speed/142.5);

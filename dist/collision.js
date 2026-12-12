@@ -46,7 +46,17 @@ export class CollisionWorld{
  // kicking still detect these objects, but they exert no force on the titan.
  ignoresBodySolid(s){return !!this.titanBody&&!s.indestructible&&!s.building&&(s.kind==='branch'||s.kind==='vehicle'||s.streetProp||s.actor&&s.kind==='convex');}
  sphereSolid(p,r,s){if(s.disabled||this.titanWalking&&s.fallingSection)return false;
- if(s.building?.pendingCuts)for(const cut of s.building.pendingCuts){if(cut.sphere){if(p.distanceToSquared(cut.p)<(cut.radius+r)**2)return false;continue;}const x=p.x-cut.p.x,y=p.y-cut.p.y,z=p.z-cut.p.z,a=x*cut.d.x+y*cut.d.y+z*cut.d.z;if(a>=-4.2&&a<=cut.depth&&x*x+y*y+z*z-a*a<(cut.radius+r)**2)return false;}
+ if(s.building?.pendingCuts)for(const cut of s.building.pendingCuts){
+  // For a cone/beam check the same voxel center that the render mask and
+  // fracture use. A fast hero must not enter a cell that comes back solid.
+  const cx=cut.grid?(s.cell?.center?.x??(Math.floor(p.x/4.2)+.5)*4.2):p.x;
+  const cy=cut.grid?(s.cell?.center?.y??(Math.floor(p.y/4.2)+.5)*4.2):p.y;
+  const cz=cut.grid?(s.cell?.center?.z??(Math.floor(p.z/4.2)+.5)*4.2):p.z;
+  const x=cx-cut.p.x,y=cy-cut.p.y,z=cz-cut.p.z,pad=cut.grid?0:r;
+  if(cut.sphere){if(x*x+y*y+z*z<=(cut.radius+pad)**2)return false;continue;}
+  const a=x*cut.d.x+y*cut.d.y+z*cut.d.z;
+  if(a>=(cut.near??-4.2)-pad&&a<=cut.depth+pad&&x*x+y*y+z*z-a*a<=(cut.radius+Math.max(0,a)*(cut.spread||0)+pad)**2)return false;
+ }
 if(p.y+r<s.y1||p.y-r>s.y2||p.x+r<s.x1||p.x-r>s.x2||p.z+r<s.z1||p.z-r>s.z2)return false;
  if(s.kind==='vehicle'){const dx=p.x-s.x,dz=p.z-s.z,lateral=dx*s.dz-dz*s.dx,longitudinal=dx*s.dx+dz*s.dz;const a=Math.max(Math.abs(lateral)-s.w,0),b=Math.max(Math.abs(longitudinal)-s.l,0),c=Math.max(s.y1-p.y,0,p.y-s.y2);return a*a+b*b+c*c<(r-.003)**2;}
  if(s.kind==='convex')return s.planes.every(q=>q.distanceToPoint(p)<r-.003);

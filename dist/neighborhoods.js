@@ -8,6 +8,9 @@ export function createNeighborhoodBuilder(api){
  const siding=['#c1b49c','#9faeb1','#bc806c','#758f9d','#b9ae87','#cfbda8'].map(mat);
  const roofs=['#494e60','#795b56','#536766'].map(mat);
  const window=mat('#36556c'),door=mat('#534539');
+ window.userData.fractureKind='glass';
+ for(const wall of siding)wall.userData.fractureKind='brick';
+ const chimney=brick.clone();chimney.userData.fractureKind='brick';
  const gable=new T.BufferGeometry();
  gable.setAttribute('position',new T.Float32BufferAttribute([
  -1,0,-1,0,1,-1,1,0,-1, -1,0,1,1,0,1,0,1,1,
@@ -24,7 +27,7 @@ export function createNeighborhoodBuilder(api){
   const y=.95+h,roof=roofs[index%roofs.length];
   if(row){box(x,y+.3,z,w+1,.6,d+1,roof,true);box(x,y+.8,z+d/2,w,.8,.3,trim);}
   else{addGeometry(gable,roof,x,y,z,w*.56,3.2,d*.56);colliders.push(convexCollider(gable,new T.Matrix4().compose(new T.Vector3(x,y,z),new T.Quaternion(),new T.Vector3(w*.56,3.2,d*.56))));}
-  box(x+w*.27,y+1.7,z-d*.2,1.2,3.4,1.2,brick,true);
+  box(x+w*.27,y+1.7,z-d*.2,1.2,3.4,1.2,chimney,true);
   for(const side of [-1,1])for(let floor=0;floor<(row?3:2);floor++)for(const q of [-1,1]){
    const wy=2.2+floor*(row?2.7:3.1),wz=z+side*(d/2+.05);
    box(x+q*w*.27,wy,wz,2,1.9,.16,trim);box(x+q*w*.27,wy,wz+side*.1,1.55,1.5,.12,window);

@@ -37,6 +37,7 @@ import {createPunches,PUNCHES} from './punches.js';
 import {createNeighborhoodBuilder} from './neighborhoods.js';
 import {createGroundDamage} from './ground-damage.js';
 import {createDestruction} from './destruction.js';
+import {fractureKind} from './fracture-materials.js';
 import {GROUND_SPEEDS,groundLabel,nextGroundMode} from './ground-modes.js';
 import * as T from './vendor/three.module.js';
 import {FLIGHT_SPEEDS,RISE_SPEED,nextFlightMode} from './flight-modes.js';
@@ -100,8 +101,9 @@ const ramp=new T.DataTexture(new Uint8Array([48,85,155,215,255]),5,1,T.RedFormat
 function mat(c,rough=.8,metal=0){const m=mobile?new T.MeshToonMaterial({color:c,gradientMap:ramp}):new T.MeshStandardMaterial({color:c,roughness:rough,metalness:metal,envMapIntensity:.45});m.onBeforeCompile=shader=>{shader.fragmentShader=shader.fragmentShader.replace('#include <opaque_fragment>',`float edgeLight=pow(1.0-clamp(dot(normalize(normal),normalize(vViewPosition)),0.0,1.0),3.0);outgoingLight+=vec3(0.025,0.055,0.09)*edgeLight;
 #include <opaque_fragment>`)};m.customProgramCacheKey=()=> mobile?'meridian-comic-v2':'collateral-desktop-lit-v1';return m;}
 const facadeStyles=[['glass','#233b65','#319bb3'],['glass','#425283','#798ed0'],['glass','#31595e','#50a8a5'],['stone','#cbb795','#3b6583'],['stone','#e3c8a0','#6372a7'],['brick','#b45d54','#3a6683'],['brick','#855276','#4b91a3'],['stone','#91aaa8','#344f7d']];
-const walls=facadeStyles.map(([s,b,g])=>{const m=new T.MeshStandardMaterial({color:'#ffffff',roughness:s==='glass'?(mobile?.24:.19):.79,metalness:s==='glass'?.48:.02});m.map=facade(s,b,g);m.envMapIntensity=s==='glass'?(mobile?.85:1.15):.22;if(!mobile)polishFacade(m,s);return m});
+const walls=facadeStyles.map(([s,b,g])=>{const m=new T.MeshStandardMaterial({color:'#ffffff',roughness:s==='glass'?(mobile?.24:.19):.79,metalness:s==='glass'?.48:.02});m.userData.fractureKind=s==='stone'?'concrete':s;m.map=facade(s,b,g);m.envMapIntensity=s==='glass'?(mobile?.85:1.15):.22;if(!mobile)polishFacade(m,s);return m});
 const concrete=mat('#c1b9a4'),roofmat=mat('#526985'),darkmetal=mat('#283d60',.5,.4),white=mat('#d0cbb9'),roadmat=mat('#3c4864'),curbmat=mat('#a4aaa9'),grassmat=mat('#468579'),bark=mat('#645344'),leafmat=mat('#298477'),leaf2=mat('#76ad79'),markmat=mat('#c5c4ad');
+darkmetal.userData.fractureKind='steel';
 roadmat.map=texCanvas((g,s)=>{g.fillStyle='#969a9e';g.fillRect(0,0,s,s);for(let i=0;i<26000;i++){g.fillStyle=rand()>.5?'#ffffff06':'#00000006';g.fillRect(rand()*s,rand()*s,1,1)}});
 if(!mobile){roadmat.bumpMap=roadmat.map;roadmat.bumpScale=.035;}
 const pavement=mat('#b8b5a8');pavement.map=texCanvas((g,s)=>{g.fillStyle='#dfddd1';g.fillRect(0,0,s,s);g.strokeStyle='#888f8855';g.lineWidth=2;g.strokeRect(0,0,s,s);for(let i=0;i<12000;i++){g.fillStyle='#00000004';g.fillRect(rand()*s,rand()*s,1,1)}});
@@ -110,19 +112,19 @@ let tallestBuilding=0;
 const buildings=[];
 for(const [material,kind] of [[concrete,'concrete'],[roofmat,'concrete'],[roadmat,'asphalt'],[pavement,'concrete'],[curbmat,'concrete'],[grassmat,'grass'],[bark,'bark']])finishSurface(material,kind);
 const streetProps=createStreetProps();
-let batchRegion='global';const renderDistricts=[],districtLods=new Map();const batches=new Map(),colliders=[],unit=new T.BoxGeometry(1,1,1).toNonIndexed();
+let batchRegion='global',damageBuilding=null;const renderDistricts=[],districtLods=new Map();const batches=new Map(),colliders=[],unit=new T.BoxGeometry(1,1,1).toNonIndexed();
 function addGeometry(geo,m,x,y,z,sx=1,sy=1,sz=1,rot=0,uvx=1,uvy=1){if(!geo.boundingBox)geo.computeBoundingBox();tallestBuilding=Math.max(tallestBuilding,y+geo.boundingBox.max.y*sy);const key=batchRegion+':'+m.id;let b=batches.get(key);if(!b){b={m,region:batchRegion,p:[],n:[],uv:[]};batches.set(key,b)}const start=b.p.length/3;const p=geo.attributes.position,n=geo.attributes.normal,uv=geo.attributes.uv,c=Math.cos(rot),s=Math.sin(rot);for(let i=0;i<p.count;i++){let px=p.getX(i)*sx,pz=p.getZ(i)*sz;b.p.push(x+px*c+pz*s,y+p.getY(i)*sy,z-px*s+pz*c);let nx=n.getX(i)/sx,ny=n.getY(i)/sy,nz=n.getZ(i)/sz,l=Math.hypot(nx,ny,nz);b.n.push((nx*c+nz*s)/l,ny/l,(-nx*s+nz*c)/l);b.uv.push((uv?uv.getX(i):0)*uvx,(uv?uv.getY(i):0)*uvy)}if(!batchRegion.endsWith(':buildings')&&Math.max(sx,sy,sz)<32&&y+geo.boundingBox.max.y*sy>1.25)return streetProps.add(b,start,b.p.length/3);}
-function box(x,y,z,w,h,d,m,collision=false){const prop=addGeometry(unit,m,x,y,z,w,h,d,0,Math.max(w,d)/4,h/4);if(collision||([roofmat,concrete,white,darkmetal,greenAccent,bark].includes(m)&&h>.18&&w>1&&d>1)){const solid={x1:x-w/2,x2:x+w/2,z1:z-d/2,z2:z+d/2,y1:y-h/2,y2:y+h/2};colliders.push(solid);if(prop){solid.streetProp=true;prop.solids.push(solid);}}}
+function box(x,y,z,w,h,d,m,collision=false){const prop=addGeometry(unit,m,x,y,z,w,h,d,0,Math.max(w,d)/4,h/4);if(collision||([roofmat,concrete,white,darkmetal,greenAccent,bark].includes(m)&&h>.18&&w>1&&d>1)){const solid={fractureKind:fractureKind(m),x1:x-w/2,x2:x+w/2,z1:z-d/2,z2:z+d/2,y1:y-h/2,y2:y+h/2};colliders.push(solid);if(prop){solid.streetProp=true;prop.solids.push(solid);}}else if(damageBuilding&&m.userData.fractureKind==='glass'){(damageBuilding.damageSkins??=[]).push({fractureKind:'glass',x1:x-w/2,x2:x+w/2,y1:y-h/2,y2:y+h/2,z1:z-d/2,z2:z+d/2});}}
 // Facade faces use their actual width, preserving human-scale windows on every elevation.
-function buildingBox(x,bottom,z,w,h,d,m){const top=bottom+h;const corners=[[[w/2,0,-d/2],[w/2,0,d/2],[w/2,h,d/2],[w/2,h,-d/2]],[[-w/2,0,d/2],[-w/2,0,-d/2],[-w/2,h,-d/2],[-w/2,h,d/2]],[[w/2,0,d/2],[-w/2,0,d/2],[-w/2,h,d/2],[w/2,h,d/2]],[[-w/2,0,-d/2],[w/2,0,-d/2],[w/2,h,-d/2],[-w/2,h,-d/2]]];const norms=[[1,0,0],[-1,0,0],[0,0,1],[0,0,-1]];const key=batchRegion+':'+m.id;let b=batches.get(key);if(!b){b={m,region:batchRegion,p:[],n:[],uv:[]};batches.set(key,b)}corners.forEach((cs,f)=>{const u=(f<2?d:w)/4.2,v=h/4.2;const uv=[[0,0],[u,0],[u,v],[0,v]];for(const i of [0,2,1,0,3,2]){b.p.push(x+cs[i][0],bottom+cs[i][1],z+cs[i][2]);b.n.push(...norms[f]);b.uv.push(...uv[i])}});box(x,top-.3,z,w,.6,d,roofmat);colliders.push({x1:x-w/2,x2:x+w/2,z1:z-d/2,z2:z+d/2,y1:bottom,y2:top});return top;}
+function buildingBox(x,bottom,z,w,h,d,m){const top=bottom+h;const corners=[[[w/2,0,-d/2],[w/2,0,d/2],[w/2,h,d/2],[w/2,h,-d/2]],[[-w/2,0,d/2],[-w/2,0,-d/2],[-w/2,h,-d/2],[-w/2,h,d/2]],[[w/2,0,d/2],[-w/2,0,d/2],[-w/2,h,d/2],[w/2,h,d/2]],[[-w/2,0,-d/2],[w/2,0,-d/2],[w/2,h,-d/2],[-w/2,h,-d/2]]];const norms=[[1,0,0],[-1,0,0],[0,0,1],[0,0,-1]];const key=batchRegion+':'+m.id;let b=batches.get(key);if(!b){b={m,region:batchRegion,p:[],n:[],uv:[]};batches.set(key,b)}corners.forEach((cs,f)=>{const u=(f<2?d:w)/4.2,v=h/4.2;const uv=[[0,0],[u,0],[u,v],[0,v]];for(const i of [0,2,1,0,3,2]){b.p.push(x+cs[i][0],bottom+cs[i][1],z+cs[i][2]);b.n.push(...norms[f]);b.uv.push(...uv[i])}});box(x,top-.3,z,w,.6,d,roofmat);colliders.push({fractureKind:fractureKind(m),x1:x-w/2,x2:x+w/2,z1:z-d/2,z2:z+d/2,y1:bottom,y2:top});return top;}
 const treeSpecs=[];
 const sphere=new T.IcosahedronGeometry(1,1).toNonIndexed(),cylinder=new T.CylinderGeometry(1,1,1,7).toNonIndexed();
 function tree(x,z,scale=1){treeSpecs.push({x,z,h:range(7,12)*scale})}
 const S=BLOCK,N=RADIUS,edge=EDGE;
 box(0,-2,0,edge*2,4,edge*2,roadmat);
 let count=0,houseCount=0;
-function beginBuilding(x,z,kind='urban'){const region=batchRegion;batchRegion+=':buildings';return {region,id:buildings.length,x,z,kind,ranges:[],solids:[],active:false,starts:new Map([...batches].map(([k,b])=>[k,b.p.length/3])),solidStart:colliders.length};}
-function endBuilding(building){for(const [key,b] of batches){const start=building.starts.get(key)||0;if(b.p.length/3>start)building.ranges.push({m:b.m,b,start,end:b.p.length/3});}building.solids=colliders.slice(building.solidStart);for(const solid of building.solids)solid.building=building;delete building.starts;delete building.solidStart;buildings.push(building);count++;if(building.kind==='house')houseCount++;batchRegion=building.region;}
+function beginBuilding(x,z,kind='urban'){const region=batchRegion;batchRegion+=':buildings';return damageBuilding={region,id:buildings.length,x,z,kind,ranges:[],solids:[],active:false,starts:new Map([...batches].map(([k,b])=>[k,b.p.length/3])),solidStart:colliders.length};}
+function endBuilding(building){for(const [key,b] of batches){const start=building.starts.get(key)||0;if(b.p.length/3>start)building.ranges.push({m:b.m,b,start,end:b.p.length/3});}building.solids=colliders.slice(building.solidStart);for(const solid of building.solids)solid.building=building;delete building.starts;delete building.solidStart;buildings.push(building);count++;if(building.kind==='house')houseCount++;damageBuilding=null;batchRegion=building.region;}
 const neighborhoods=createNeighborhoodBuilder({box,addGeometry,buildingBox,tree,mat,unit,colliders,beginBuilding,endBuilding,materials:{grass:grassmat,pavement,road:roadmat,trim:white,metal:darkmetal,brick:concrete}});
 
 for(let ix=-N;ix<=N;ix++)for(let iz=-N;iz<=N;iz++){
@@ -134,13 +136,13 @@ const center=Math.exp(-(ix**2+iz**2)/15);const dist=Math.hypot(ix,iz);
 const landmark=ix===0&&iz===0;const split=zone==='outer'||(rand()>.2&&!landmark);const plots=zone==='outer'?[[-21,0],[21,0]]:split?[[-21,-21],[21,-21],[-21,21],[21,21]]:[[0,0]];
 for(const [ox,oz] of plots){if(!landmark&&rand()<.025)continue;const bx=x+ox,bz=z+oz,w=split?range(25,36):range(49,67),d=split?range(25,36):range(47,67);let h=zone==='outer'?Math.round(range(8.4,25.2)/4.2)*4.2:zone==='core'?Math.round(range(180,275)/4.2)*4.2:Math.round((range(14,30)+center*range(40,170))/4.2)*4.2;if(zone!=='core')h=Math.max(h,transitionHeight(bx,bz));const modern=landmark||h>75||rand()<(zone==='outer'?.07:.24);const material=modern?walls[Math.floor(rand()*3)]:walls[3+Math.floor(rand()*5)];if(!split&&zone!=='core')h*=1.3;if(landmark)h=360;
 const variant=landmark?4:Math.floor(Math.abs(Math.sin(bx*12.9898+bz*78.233))*10000)%6;
-const baseRegion=batchRegion;batchRegion+=':buildings';const building={region:baseRegion,id:buildings.length,x:bx,z:bz,ranges:[],solids:[],active:false};const starts=new Map([...batches].map(([m,b])=>[m,b.p.length/3]));const solidStart=colliders.length;
+const baseRegion=batchRegion;batchRegion+=':buildings';const building={region:baseRegion,id:buildings.length,x:bx,z:bz,ranges:[],solids:[],active:false};damageBuilding=building;const starts=new Map([...batches].map(([m,b])=>[m,b.p.length/3]));const solidStart=colliders.length;
 const baseH=modern?8.4:4.2;buildingBox(bx,.5,bz,w+2,baseH,d+2,modern?walls[1]:material);
 let top;
 if(variant===4&&h>45){
   const geo=new T.CylinderGeometry(.78,1,1,landmark?8:20,1,true).toNonIndexed();const uv=geo.attributes.uv;for(let k=0;k<uv.count;k++){uv.setXY(k,uv.getX(k)*Math.PI*(w+d)/2/4.2,uv.getY(k)*h/4.2)}
   addGeometry(geo,material,bx,baseH+.5+h/2,bz,w/2,h,d/2);top=baseH+.5+h;
-  colliders.push(convexCollider(geo,new T.Matrix4().compose(new T.Vector3(bx,baseH+.5+h/2,bz),new T.Quaternion(),new T.Vector3(w/2,h,d/2))));
+  colliders.push(convexCollider(geo,new T.Matrix4().compose(new T.Vector3(bx,baseH+.5+h/2,bz),new T.Quaternion(),new T.Vector3(w/2,h,d/2))));colliders.at(-1).fractureKind=fractureKind(material);
   const cap=new T.CylinderGeometry(1,1,1,landmark?8:20).toNonIndexed();addGeometry(cap,roofmat,bx,top,bz,w*.39,.8,d*.39);colliders.push(convexCollider(cap,new T.Matrix4().compose(new T.Vector3(bx,top,bz),new T.Quaternion(),new T.Vector3(w*.39,.8,d*.39))));
   for(let f=16;f<h;f+=16.8){const t=1-.22*f/h;addGeometry(cap,landmark?goldAccent:cyanAccent,bx,baseH+f,bz,w*.5*t,.45,d*.5*t)}
   if(landmark){const crown=new T.CylinderGeometry(.12,1,1,8).toNonIndexed();addGeometry(crown,goldAccent,bx,top+20,bz,w*.4,40,d*.4);colliders.push(convexCollider(crown,new T.Matrix4().compose(new T.Vector3(bx,top+20,bz),new T.Quaternion(),new T.Vector3(w*.4,40,d*.4))));box(bx,top+54,bz,.8,30,.8,cyanAccent);top+=40;}
@@ -159,7 +161,7 @@ const accent=[coralAccent,cyanAccent,goldAccent,greenAccent][Math.abs(ix+iz)%4];
 box(bx,4.5,bz+d/2+1.55,w*.67,.8,.35,accent);
 box(bx,.7,bz+d/2+1.6,10,.5,3,concrete);box(bx,3.2,bz+d/2+1.4,10,.25,3.6,darkmetal);
 for(let j=0;j<2;j++){box(bx+range(-w*.23,w*.23),top+1.3,bz+range(-d*.22,d*.22),range(2,5),2,range(2,5),roofmat)}
-for(const [m,b] of batches){const start=starts.get(m)||0;if(b.p.length/3>start)building.ranges.push({m:b.m,b,start,end:b.p.length/3});}building.solids=colliders.slice(solidStart);for(const solid of building.solids)solid.building=building;buildings.push(building);count++;batchRegion=baseRegion;
+for(const [m,b] of batches){const start=starts.get(m)||0;if(b.p.length/3>start)building.ranges.push({m:b.m,b,start,end:b.p.length/3});}building.solids=colliders.slice(solidStart);for(const solid of building.solids)solid.building=building;buildings.push(building);count++;damageBuilding=null;batchRegion=baseRegion;
 }
 for(let t=-1;t<=1;t+=2){tree(x+t*37,z+36,.75);tree(x+t*37,z-36,.75)}
 }
