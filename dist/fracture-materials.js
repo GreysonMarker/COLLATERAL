@@ -24,7 +24,7 @@ export function impactFractureKind(building,point,hint=null){
  }
  if(closest<Infinity)return kind;
  // If actor collision supplied the real collider, prefer it to a nearby trim.
- if(hint?.fractureKind)return hint.fractureKind;
+ if(hint?.fractureKind&&!hint.cell)return hint.fractureKind;
  // An opened building exposes its concrete core, not a new glass curtain wall.
  let best=null;
  for(const s of building.solids){

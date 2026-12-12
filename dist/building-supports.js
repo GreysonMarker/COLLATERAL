@@ -1,4 +1,3 @@
-import * as T from './vendor/three.module.js';
 import {cutSolid} from './heat-cut.js';
 // Columns are generated only when damage exposes the interior. Intact buildings
 // retain their shared city batches, with no extra per-frame structural simulation.
@@ -9,12 +8,18 @@ export function* prepareSupports(b){
   const x=s.x1+(s.x2-s.x1)*u,z=s.z1+(s.z2-s.z1)*v;
   positions.set(x.toFixed(3)+','+z.toFixed(3),{x,z});
  }
+ // Index each column into only the voxel columns it can intersect.
+ const radius=.14, columns=new Map();
+ for(const p of positions.values())for(let x=Math.floor((p.x-radius)/4.2);x<=Math.floor((p.x+radius)/4.2);x++)for(let z=Math.floor((p.z-radius)/4.2);z<=Math.floor((p.z+radius)/4.2);z++){
+  const key=x+','+z;if(!columns.has(key))columns.set(key,[]);columns.get(key).push(p);
+ }
  b.supportLayers=new Map();
  let work=0;for(const c of b.cells.values()){if(++work%32===0)yield;
+  const candidates=columns.get(c.x+','+c.z);if(!candidates||!c.parts.length)continue;
   c.beams=[];
-  for(const {x,z} of positions.values())for(const p of c.parts){
-   const r=.14;if(x+r<=p.x1||x-r>=p.x2||z+r<=p.z1||z-r>=p.z2)continue;
-   if(p.planes&&[p.y1+.001,p.y2-.001].some(y=>p.planes.some(plane=>plane.distanceToPoint(new T.Vector3(x,y,z))>0)))continue;
+  for(const {x,z} of candidates)for(const p of c.parts){
+   const r=radius;if(x+r<=p.x1||x-r>=p.x2||z+r<=p.z1||z-r>=p.z2)continue;
+   if(p.planes?.some(({normal:n,constant:k})=>n.x*x+n.y*(n.y>=0?p.y2-.001:p.y1+.001)+n.z*z+k>0))continue;
    const box={x1:Math.max(x-r,p.x1),x2:Math.min(x+r,p.x2),y1:p.y1,y2:p.y2,z1:Math.max(z-r,p.z1),z2:Math.min(z+r,p.z2)};
    const beam={x:(box.x1+box.x2)*.5,z:(box.z1+box.z2)*.5,box,parts:[box],cell:c,broken:false};c.beams.push(beam);
    if(!b.supportLayers.has(c.y))b.supportLayers.set(c.y,[]);b.supportLayers.get(c.y).push(beam);

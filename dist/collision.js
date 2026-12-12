@@ -8,10 +8,31 @@ export function convexCollider(geometry,matrix){
  planes.push(new T.Plane(new T.Vector3(0,1,0),-bounds.max.y),new T.Plane(new T.Vector3(0,-1,0),bounds.min.y));
  return {kind:'convex',planes,x1:bounds.min.x,x2:bounds.max.x,y1:bounds.min.y,y2:bounds.max.y,z1:bounds.min.z,z2:bounds.max.z};
 }
+const inactive=s=>s.disabled||s.cell&&s.building&&!s.building.active;
 export class CollisionWorld{
- constructor(solids,ground){this.grid=new Map();this.dynamic=new Map();this.structures=new Map();this.heroSections=new Map();this.fragments=new Map();this.fragmentColumns=new Map();this.ground=ground;this._maps=[this.grid,this.dynamic,this.structures];this._heroMaps=[...this._maps,this.heroSections];for(const s of solids){if(s.kind==='branch'){s.x1=Math.min(s.a.x,s.b.x)-s.r;s.x2=Math.max(s.a.x,s.b.x)+s.r;s.y1=Math.min(s.a.y,s.b.y)-s.r;s.y2=Math.max(s.a.y,s.b.y)+s.r;s.z1=Math.min(s.a.z,s.b.z)-s.r;s.z2=Math.max(s.a.z,s.b.z)+s.r}for(let x=Math.floor(s.x1/56);x<=Math.floor(s.x2/56);x++)for(let z=Math.floor(s.z1/56);z<=Math.floor(s.z2/56);z++){const key=x+','+z;if(!this.grid.has(key))this.grid.set(key,[]);this.grid.get(key).push(s)}}}
- addStatic(s){if(s.cell){const x=s.cell.x,y=s.cell.y,z=s.cell.z,k=x+','+y+','+z,col=x+','+z;if(!this.fragments.has(k))this.fragments.set(k,[]);this.fragments.get(k).push(s);if(!this.fragmentColumns.has(col))this.fragmentColumns.set(col,[]);this.fragmentColumns.get(col).push(s);return;}for(let x=Math.floor(s.x1/56);x<=Math.floor(s.x2/56);x++)for(let z=Math.floor(s.z1/56);z<=Math.floor(s.z2/56);z++){const key=x+','+z;if(!this.grid.has(key))this.grid.set(key,[]);this.grid.get(key).push(s);}}
- removeFragments(building){for(const map of [this.fragments,this.fragmentColumns])for(const [key,list] of map){const keep=list.filter(s=>s.building!==building);if(keep.length)map.set(key,keep);else map.delete(key);}}
+ constructor(solids,ground){this.grid=new Map();this.dynamic=new Map();this.structures=new Map();this.heroSections=new Map();this.fragments=new Map();this.fragmentColumns=new Map();this.fragmentOwners=new WeakMap();this.ground=ground;this._maps=[this.grid,this.dynamic,this.structures];this._heroMaps=[...this._maps,this.heroSections];for(const s of solids){if(s.kind==='branch'){s.x1=Math.min(s.a.x,s.b.x)-s.r;s.x2=Math.max(s.a.x,s.b.x)+s.r;s.y1=Math.min(s.a.y,s.b.y)-s.r;s.y2=Math.max(s.a.y,s.b.y)+s.r;s.z1=Math.min(s.a.z,s.b.z)-s.r;s.z2=Math.max(s.a.z,s.b.z)+s.r}for(let x=Math.floor(s.x1/56);x<=Math.floor(s.x2/56);x++)for(let z=Math.floor(s.z1/56);z<=Math.floor(s.z2/56);z++){const key=x+','+z;if(!this.grid.has(key))this.grid.set(key,[]);this.grid.get(key).push(s)}}}
+ addStatic(s){
+  if(s.cell){
+   const {x,y,z}=s.cell,k=x+','+y+','+z,col=x+','+z;
+   if(!this.fragments.has(k))this.fragments.set(k,[]);
+   this.fragments.get(k).push(s);
+   if(!this.fragmentColumns.has(col))this.fragmentColumns.set(col,[]);
+   this.fragmentColumns.get(col).push(s);
+   if(s.building){let keys=this.fragmentOwners.get(s.building);if(!keys){keys=[new Set(),new Set()];this.fragmentOwners.set(s.building,keys);}keys[0].add(k);keys[1].add(col);}
+   return;
+  }
+  for(let x=Math.floor(s.x1/56);x<=Math.floor(s.x2/56);x++)for(let z=Math.floor(s.z1/56);z<=Math.floor(s.z2/56);z++){
+   const key=x+','+z;if(!this.grid.has(key))this.grid.set(key,[]);this.grid.get(key).push(s);
+  }
+ }
+ removeFragments(building){
+  const keys=this.fragmentOwners.get(building);if(!keys)return;
+  for(const [map,buckets] of [[this.fragments,keys[0]],[this.fragmentColumns,keys[1]]])for(const k of buckets){
+   const keep=(map.get(k)||[]).filter(s=>s.building!==building);
+   if(keep.length)map.set(k,keep);else map.delete(k);
+  }
+  this.fragmentOwners.delete(building);
+ }
  setStructures(solids){this.structures.clear();for(const s of solids)for(let x=Math.floor(s.x1/56);x<=Math.floor(s.x2/56);x++)for(let z=Math.floor(s.z1/56);z<=Math.floor(s.z2/56);z++){const key=x+','+z;if(!this.structures.has(key))this.structures.set(key,[]);this.structures.get(key).push(s);}}
  setHeroSections(solids){this.heroSections.clear();for(const s of solids)for(let x=Math.floor(s.x1/56);x<=Math.floor(s.x2/56);x++)for(let z=Math.floor(s.z1/56);z<=Math.floor(s.z2/56);z++){const key=x+','+z;if(!this.heroSections.has(key))this.heroSections.set(key,[]);this.heroSections.get(key).push(s);}}
  setDynamic(solids){this.dynamic.clear();for(const s of solids)for(let x=Math.floor(s.x1/56);x<=Math.floor(s.x2/56);x++)for(let z=Math.floor(s.z1/56);z<=Math.floor(s.z2/56);z++){const key=x+','+z;if(!this.dynamic.has(key))this.dynamic.set(key,[]);this.dynamic.get(key).push(s)}}
@@ -20,8 +41,8 @@ export class CollisionWorld{
  nearbyBounds(x1,z1,x2,z2,y1=null,y2=null,hero=false,result=new Set()){
   result.clear();
   if(this.fragments.size)for(let x=Math.floor(x1/4.2);x<=Math.floor(x2/4.2);x++)for(let z=Math.floor(z1/4.2);z<=Math.floor(z2/4.2);z++){
-   if(y1===null){const list=this.fragmentColumns.get(x+','+z);if(list)for(const s of list)if(!s.disabled)result.add(s);}
-   else for(let y=Math.floor(y1/4.2);y<=Math.floor(y2/4.2);y++){const list=this.fragments.get(x+','+y+','+z);if(list)for(const s of list)if(!s.disabled)result.add(s);}
+   if(y1===null){const list=this.fragmentColumns.get(x+','+z);if(list)for(const s of list)if(!inactive(s))result.add(s);}
+   else for(let y=Math.floor(y1/4.2);y<=Math.floor(y2/4.2);y++){const list=this.fragments.get(x+','+y+','+z);if(list)for(const s of list)if(!inactive(s))result.add(s);}
   }
   for(let x=Math.floor(x1/56);x<=Math.floor(x2/56);x++)for(let z=Math.floor(z1/56);z<=Math.floor(z2/56);z++){
    const k=x+','+z;
@@ -45,7 +66,7 @@ export class CollisionWorld{
  // Actor movement filtering is separate from geometric hit tests: crushing and
  // kicking still detect these objects, but they exert no force on the titan.
  ignoresBodySolid(s){return !!this.titanBody&&!s.indestructible&&!s.building&&(s.kind==='branch'||s.kind==='vehicle'||s.streetProp||s.actor&&s.kind==='convex');}
- sphereSolid(p,r,s){if(s.disabled||this.titanWalking&&s.fallingSection)return false;
+ sphereSolid(p,r,s){if(inactive(s)||this.titanWalking&&s.fallingSection)return false;
  if(s.building?.pendingCuts)for(const cut of s.building.pendingCuts){
   // For a cone/beam check the same voxel center that the render mask and
   // fracture use. A fast hero must not enter a cell that comes back solid.

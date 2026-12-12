@@ -69,3 +69,48 @@ wall.s.disabled=true;
 assert(!traceFracture(world,V(15,5,0),V(26,5,0),.25,null,hit,q),'removed solids cannot deflect debris');
 
 console.log('PASS: citywide glass/brick/concrete/steel; cold punch and beam collision; persistent holes and reset; swept debris; desktop/mobile budgets.');
+
+// A cold large tower that was hit first must not monopolize the queue, and
+// visit/mesh work must never restore either building's standing collision.
+{
+ const far=sample(850,950,'glass',{w:117,h:270,convex:true});
+ const near=sample(0,0,'brick',{w:21,h:14});
+ const scene=new T.Scene(),world=new CollisionWorld([far.s,near.s],()=>0);
+ const d=createDestruction(scene,world,{concrete:near.material,roofmat:far.material,mobile:true});
+ for(const t of [far,near]){
+  d.punch(t.building,t.point,t.direction,'serious',{
+   origin:t.point.clone().add(V(-1)),width:4.4,reach:25,spread:0,
+  });
+  assert(!world.sphereHit(t.point.clone().add(V(3)),.25,false));
+ }
+ let nearFrame=-1,farFrame=-1;
+ for(let i=0;i<400;i++){
+  d.update(1/60,near.point);
+  if(nearFrame<0&&near.building.active)nearFrame=i;
+  if(farFrame<0&&far.building.active)farFrame=i;
+  if(nearFrame>=0&&farFrame>=0)break;
+ }
+ assert(nearFrame>=0&&(farFrame<0||nearFrame<farFrame),'nearby wreckage completes its first stage before a previously queued giant');
+ assert(!world.sphereHit(near.point.clone().add(V(3)),.25,false),'mesh replacement preserves the hole');
+ // Moving the prewarm target to the distant tower may evict speculative work,
+ // never an active damaged building.
+ for(let i=0;i<90;i++){d.prepareNearby(1/60,far.point,V(),[far.building,near.building]);d.update(1/60,far.point);}
+ assert(!world.sphereHit(near.point.clone().add(V(3)),.25,false),'coming back must not respawn damaged walls');
+ d.reset();
+ assert(world.sphereHit(near.point.clone().add(V(3)),.25,false));
+}
+{
+ const a={active:false},b={active:true},cell={x:0,y:0,z:0,center:V(2.1,2.1,2.1)};
+ const world=new CollisionWorld([],()=>-100),probe=V(2,2,2);
+ const part={x1:0,x2:4,y1:0,y2:4,z1:0,z2:4,cell};
+ world.addStatic({...part,building:a});
+ assert(!world.sphereHit(probe,.25,false),'preparation cannot leak collision');
+ a.active=true;
+ assert(world.sphereHit(probe,.25,false));
+ world.addStatic({...part,building:b});
+ world.removeFragments(a);
+ assert(world.sphereHit(probe,.25,false),'removing stale fragments does not delete a neighboring owner');
+ world.removeFragments(b);
+ assert(!world.sphereHit(probe,.25,false));
+}
+console.log('PASS: nearby damage is prioritized; standing damage survives travel; speculative collision stays off; bucket cleanup is building-scoped.');

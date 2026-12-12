@@ -7,6 +7,7 @@ import * as T from './vendor/three.module.js';
 export const NORMAL_DAMAGE_RADIUS=12;
 export const HEAT_DAMAGE_RADIUS=.5;
 const CELL=4.2,clamp=T.MathUtils.clamp;
+const FACE_NORMALS=[new T.Vector3(1,0,0),new T.Vector3(-1,0,0),new T.Vector3(0,1,0),new T.Vector3(0,-1,0),new T.Vector3(0,0,1),new T.Vector3(0,0,-1)];
 const NEIGHBORS=[[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]];
 // Damage depends on inward speed as well as total speed. A fast skim cuts a
 // side trench; it only destabilizes the tower if the remaining supports fail.
@@ -105,20 +106,38 @@ export function createDestruction(scene,world,{concrete,roofmat,mobile=false,cam
   for(let i=0;i<8;i++){const angle=i*2.399,offset=new T.Vector3(Math.cos(angle),0,Math.sin(angle)).multiplyScalar(radius*(.18+Math.random()*.50)),p=point.clone().add(offset);p.y=world.ground(p.x,p.z)+.8;const v=direction.clone().multiplyScalar(18+Math.random()*24);v.y=15+Math.random()*18;const piece=spawn(p,v,2+Math.random()*2);if(!piece)continue;piece.size.set(2+Math.random()*4,.35+Math.random()*.85,1.5+Math.random()*3);piece.color=new T.Color(i%3===0?'#aaa396':'#414958');}
  }
  const prepared=new Map(),urgent=new Map(),visualJobs=[];
+ let urgentTicket=0,turn=0;
+ const nearScore=(b,p)=>p?(b.x-p.x)**2+(b.z-p.z)**2:0;
+ function enqueueVisual(b,work,priority=0){
+  b.visualWork=(b.visualWork||0)+1;visualJobs.push({b,work,priority,frame:turn});
+ }
  function* prepare(b){
   let work=0;b.cells=new Map();b.meshes=[];b.bounds=new T.Box3();for(const s of b.solids)b.bounds.union(bounds(s));b.height=b.bounds.max.y-b.bounds.min.y;b.layers=new Map();
   // Keep the original facade triangles and UVs. Cut them into replaceable cells
   // only when a building first takes damage; intact city geometry stays batched.
+  const sharedPlanes=new Map();
+  function cellPlane(side,value){
+   const k=side+','+value;
+   let plane=sharedPlanes.get(k);
+   if(!plane){plane=new T.Plane(FACE_NORMALS[side],side%2?value:-value);sharedPlanes.set(k,plane);}
+   return plane;
+  }
   for(const s of b.solids){
+   const convex=s.kind==='convex';
    for(let x=Math.floor(s.x1/CELL);x<=Math.floor((s.x2-.001)/CELL);x++)for(let y=Math.floor(s.y1/CELL);y<=Math.floor((s.y2-.001)/CELL);y++)for(let z=Math.floor(s.z1/CELL);z<=Math.floor((s.z2-.001)/CELL);z++){
-    const k=key(x,y,z);let c=b.cells.get(k);if(!c){c={x,y,z,k,parts:[],surfaces:new Map(),removed:false};b.cells.set(k,c);}
-    const part={x1:Math.max(x*CELL,s.x1),x2:Math.min((x+1)*CELL,s.x2),y1:Math.max(y*CELL,s.y1),y2:Math.min((y+1)*CELL,s.y2),z1:Math.max(z*CELL,s.z1),z2:Math.min((z+1)*CELL,s.z2),building:b,cell:c};
-    if(s.kind==='convex'){
-     const box=bounds(part),points=[];for(const xx of [box.min.x,box.max.x])for(const yy of [box.min.y,box.max.y])for(const zz of [box.min.z,box.max.z])points.push(new T.Vector3(xx,yy,zz));
-     if(s.planes.some(p=>points.every(v=>p.distanceToPoint(v)>.001)))continue;
-     part.kind='convex';part.planes=[...s.planes,new T.Plane(new T.Vector3(1,0,0),-part.x2),new T.Plane(new T.Vector3(-1,0,0),part.x1),new T.Plane(new T.Vector3(0,1,0),-part.y2),new T.Plane(new T.Vector3(0,-1,0),part.y1),new T.Plane(new T.Vector3(0,0,1),-part.z2),new T.Plane(new T.Vector3(0,0,-1),part.z1)];
-    }
-    c.parts.push(part);if(++work%32===0)yield;
+    if(++work%32===0)yield;
+    const x1=Math.max(x*CELL,s.x1),x2=Math.min((x+1)*CELL,s.x2);
+    const y1=Math.max(y*CELL,s.y1),y2=Math.min((y+1)*CELL,s.y2);
+    const z1=Math.max(z*CELL,s.z1),z2=Math.min((z+1)*CELL,s.z2);
+    // A plane separates the voxel if even its nearest corner is outside.
+    // This is the same eight-corner test without allocating eight vectors.
+    if(convex&&s.planes.some(({normal:n,constant:k})=>
+     n.x*(n.x>=0?x1:x2)+n.y*(n.y>=0?y1:y2)+n.z*(n.z>=0?z1:z2)+k>.001))continue;
+    const k=key(x,y,z);let c=b.cells.get(k);
+    if(!c){c={x,y,z,k,parts:[],surfaces:new Map(),removed:false};b.cells.set(k,c);}
+    const part={x1,x2,y1,y2,z1,z2,building:b,cell:c,fractureKind:s.fractureKind};
+    if(convex){part.kind='convex';part.planes=[...s.planes,cellPlane(0,x2),cellPlane(1,x1),cellPlane(2,y2),cellPlane(3,y1),cellPlane(4,z2),cellPlane(5,z1)];}
+    c.parts.push(part);
    }
   }
   for(const r of b.ranges){const g=r.b.geometry,p=g.attributes.position,n=g.attributes.normal,u=g.attributes.uv;r.originalPositions??=p.array.slice(r.start*3,r.end*3);
@@ -141,26 +160,62 @@ export function createDestruction(scene,world,{concrete,roofmat,mobile=false,cam
   b.renderBands=new Map();b.renderMeshes=new Map();b.dirtyBands=new Set();
   for(const c of b.cells.values()){if(++work%32===0)yield;const band=Math.floor(c.y/8);if(!b.renderBands.has(band))b.renderBands.set(band,[]);b.renderBands.get(band).push(c);}
   b.liveBands=new Map([...b.renderBands].map(([band,cells])=>[band,cells.length]));b.mesh=new T.Group();
-  for(const [band,cells] of b.renderBands){const mesh=yield* geometryTask(b,cells);b.renderMeshes.set(band,mesh);b.mesh.add(mesh);}
+  for(const [band,cells] of b.renderBands){const mesh=yield* geometryTask(b,cells,false);b.renderMeshes.set(band,mesh);b.mesh.add(mesh);}
 
  }
  function activate(b){
   if(b.active)return true;const job=prepared.get(b)||{iterator:prepare(b),done:false};
   if(!job.done||!job.registered){prepared.set(b,job);return false;}prepared.delete(b);b.active=true;
-  for(const c of b.cells.values())for(const part of c.parts)part.disabled=!!c.removed;
   for(const s of b.solids)s.disabled=true;
   for(const r of b.ranges){const p=r.b.geometry.attributes.position;for(let i=r.start;i<r.end;i++)p.setXYZ(i,0,-10000,0);p.addUpdateRange(r.start*3,(r.end-r.start)*3);p.needsUpdate=true;}
   active.add(b);stats.damagedBuildings++;scene.add(b.mesh);impactVisuals.activate(b);return true;
  }
- function defer(b,action){if(!urgent.has(b))urgent.set(b,[]);urgent.get(b).push(action);stats.queuedImpacts=(stats.queuedImpacts||0)+1;}
- function* registerParts(b){let n=0;for(const c of b.cells.values())for(const part of c.parts){part.disabled=true;world.addStatic(part);if(++n%32===0)yield;}}
- function servicePreparation(b,deadline){let job=prepared.get(b);if(!job){job={iterator:prepare(b),done:false};prepared.set(b,job);}let units=0;while(!job.done&&units++<80&&performance.now()<deadline)job.done=job.iterator.next().done;if(job.done&&!job.registered){job.registration??=registerParts(b);while(!job.registered&&units++<80&&performance.now()<deadline)job.registered=job.registration.next().done;}return job.done&&job.registered;}
+ function defer(b,action){if(!urgent.has(b))urgent.set(b,{actions:[],ticket:urgentTicket++});urgent.get(b).actions.push(action);stats.queuedImpacts=(stats.queuedImpacts||0)+1;}
+ function* registerParts(b){let n=0;for(const c of b.cells.values())for(const part of c.parts){world.addStatic(part);if(++n%32===0)yield;}}
+ function servicePreparation(b,deadline,quota=384){
+  let job=prepared.get(b);
+  if(!job){job={iterator:prepare(b),done:false};prepared.set(b,job);}
+  let units=0;
+  while(!job.done&&units++<quota&&performance.now()<deadline)job.done=job.iterator.next().done;
+  if(job.done&&!job.registered){
+   job.registration??=registerParts(b);
+   while(!job.registered&&units++<quota&&performance.now()<deadline)job.registered=job.registration.next().done;
+  }
+  return job.done&&job.registered;
+ }
+ function serviceUrgent(player){
+  const start=performance.now(),deadline=start+(mobile?2.8:3.6);
+  // Most slices go to nearby damage. Every fourth frame also prioritizes the
+  // oldest request so distant damage cannot starve while the player moves.
+  const ageFirst=turn%4===0;
+  const backlog=[...urgent].sort((a,b)=>
+   (ageFirst?a[1].ticket-b[1].ticket:nearScore(a[0],player)-nearScore(b[0],player))||a[1].ticket-b[1].ticket);
+  for(let lap=0;lap<6&&performance.now()<deadline;lap++){
+   let tried=false;
+   for(const [b,entry] of backlog){
+    if(performance.now()>=deadline)break;
+    if(!urgent.has(b))continue;
+    tried=true;
+    const slice=Math.min(deadline,performance.now()+(lap===0?.75:1.45));
+    if(!b.active&&!servicePreparation(b,slice,lap===0?128:256))continue;
+    if(!activate(b))continue;
+    // A building keeps the exact order its hits arrived in.
+    if(entry.actions.length)entry.actions.shift()();
+    if(!entry.actions.length){b.pendingCuts=null;urgent.delete(b);}
+   }
+   if(!tried)break;
+  }
+  stats.urgentPreparationMs=performance.now()-start;
+  stats.pendingPreparations=urgent.size;
+ }
+
 
  function addPendingCut(b,cut){b.pendingCuts??=[];if(b.pendingCuts.length<32)b.pendingCuts.push(cut);}
  function contactCut(b,point,velocity,profile){addPendingCut(b,{p:point.clone(),d:velocity.clone().normalize(),radius:profile.radius+CELL*.65,depth:profile.depth+CELL});}
  let preparationClock=1,preparationTargets=[];
  function prepareNearby(dt,position,velocity,buildings){
   preparationClock+=dt;
+  if(urgent.size){stats.preparationMs=0;return;}
   if(preparationClock>.25){preparationClock=0;const speed=velocity.length(),dx=speed>1?velocity.x/speed:0,dz=speed>1?velocity.z/speed:0;
    const nearest=[];for(const b of buildings){if(b.active)continue;const x=b.x-position.x,z=b.z-position.z,d=x*x+z*z;if(d>=500*500)continue;const score=d*(x*dx+z*dz>0?.35:1);if(nearest.length===8&&score>=nearest[7].score)continue;let i=0;while(i<nearest.length&&nearest[i].score<=score)i++;nearest.splice(i,0,{b,score});if(nearest.length>8)nearest.pop();}preparationTargets=nearest.map(t=>t.b);
    for(const [b] of prepared)if(!preparationTargets.includes(b)&&!urgent.has(b)){prepared.delete(b);world.removeFragments(b);clearRenderBands(b);b.cells=b.layers=b.supportLayers=null;b.pendingCuts=null;b.detaching=b.rebuilding=false;for(const r of b.ranges)delete r.originalPositions;}
@@ -172,8 +227,9 @@ export function createDestruction(scene,world,{concrete,roofmat,mobile=false,cam
  function* geometryTask(b,cells,cut=true,section=false){
   const selected=section?new Set(cells.map(c=>c.k)):null;
   const groups=new Map();let work=0;for(const c of cells){if(++work%8===0)yield;for(const [m,s] of c.surfaces){if(!groups.has(m))groups.set(m,bucket());const g=groups.get(m);for(const k of ['p','n','uv'])for(const v of s[k])g[k].push(v);}
-   for(const beam of c.beams||[])for(const part of beam.parts){if(!groups.has(supportMaterial))groups.set(supportMaterial,bucket());const target=groups.get(supportMaterial);if(part.cutFaces){for(const face of part.cutFaces)addPoly(target,face.p);}else addBox(target,part);}
-   if(!cut||!c.parts.length)continue;
+   const exposed=cut&&c.parts.length&&c.neighbors.some(n=>selected?!selected.has(n.k):n.removed);
+   if(exposed)for(const beam of c.beams||[])for(const part of beam.parts){if(!groups.has(supportMaterial))groups.set(supportMaterial,bucket());const target=groups.get(supportMaterial);if(part.cutFaces){for(const face of part.cutFaces)addPoly(target,face.p);}else addBox(target,part);}
+   if(!exposed)continue;
    // Fresh fracture faces are solid and share the bounds of their collision cell.
    for(const [dx,dy,dz] of NEIGHBORS){
     const neighbor=b.cells.get(key(c.x+dx,c.y+dy,c.z+dz));if(!neighbor||(selected?selected.has(neighbor.k):!neighbor.removed))continue;
@@ -191,8 +247,11 @@ export function createDestruction(scene,world,{concrete,roofmat,mobile=false,cam
  }
  function dispose(root){root.traverse(o=>{if(o.geometry)o.geometry.dispose();if(o.userData.ownedMaterial)o.material.dispose();});root.removeFromParent();}
  function clearRenderBands(b){if(b.mesh)dispose(b.mesh);b.mesh=null;b.renderBands=b.renderMeshes=b.dirtyBands=null;}
- function* rebuildBand(b){
-  const band=b.dirtyBands.values().next().value;
+ function* rebuildBand(b,player){
+  // When the player flies back past an impact, refine that floor first.
+  let band,dist=Infinity;
+  for(const y of b.dirtyBands){const d=player?Math.abs((y+.5)*8*CELL-player.y):0;if(d<dist){band=y;dist=d;}}
+
   if(band===undefined){dirty.delete(b);return;}
   b.dirtyBands.delete(band);
   const cells=b.renderBands.get(band)||[],old=b.renderMeshes.get(band);
@@ -228,7 +287,7 @@ export function createDestruction(scene,world,{concrete,roofmat,mobile=false,cam
   clearRenderBands(b);
   for(const r of b.ranges){if(!r.originalPositions)continue;const p=r.b.geometry.attributes.position;p.array.set(r.originalPositions,r.start*3);p.addUpdateRange(r.start*3,(r.end-r.start)*3);p.needsUpdate=true;delete r.originalPositions;}
   world.removeFragments(b);for(const solid of b.solids)solid.disabled=false;
-  b.blastDamaged=false;b.collapseStart=null;b.collapseLevel=null;b.supportLayers=null;b.lastHeat=null;b.cells=null;b.layers=null;b.active=b.falling=b.pending=b.detaching=b.rebuilding=false;b.pendingCuts=null;dirty.delete(b);active.delete(b);stats.respawns=(stats.respawns||0)+1;
+  b.blastDamaged=false;b.collapseStart=null;b.collapseLevel=null;b.supportLayers=null;b.lastHeat=null;b.cells=null;b.layers=null;b.active=b.falling=b.pending=b.detaching=b.rebuilding=false;b.visualWork=0;b.pendingCuts=null;dirty.delete(b);active.delete(b);stats.respawns=(stats.respawns||0)+1;
  }
  function assessSupports(b,velocity){
   const live=[],rows=new Map();let maxY=-Infinity,baseY=Infinity;
@@ -376,7 +435,7 @@ export function createDestruction(scene,world,{concrete,roofmat,mobile=false,cam
   }
   if(!removed.length)return;
   // Original textured surfaces become moving fragments, not invisible geometry.
-  visualJobs.push((function*(){for(const group of (yield* chunks(cone?.sphere?removed.filter((_,i)=>i%Math.max(1,Math.ceil(removed.length/128))===0):removed,[2,2,2]))){
+  enqueueVisual(b,(function*(){for(const group of (yield* chunks(cone?.sphere?removed.filter((_,i)=>i%Math.max(1,Math.ceil(removed.length/128))===0):removed,[2,2,2]))){
    const mesh=yield* geometryTask(b,group,true,true);if(!mesh.children.length)continue;
    const box=new T.Box3().setFromObject(mesh),center=box.getCenter(new T.Vector3()),size=box.getSize(new T.Vector3());
    for(const child of mesh.children){child.position.sub(center);child.castShadow=false;}
@@ -449,15 +508,15 @@ export function createDestruction(scene,world,{concrete,roofmat,mobile=false,cam
  function update(dt,player){
   stats.spawnedLastFrame=spawned;spawned=clouds=0;
 
-  clock+=dt;for(const b of active)if(b.collapseStart!=null&&impactVisuals.has(b)){const t=clock-b.collapseStart;impactVisuals.collapse(b,b.collapseLevel,-t-9*t*t);}
+  clock+=dt;turn++;for(const b of active)if(b.collapseStart!=null&&impactVisuals.has(b)){const t=clock-b.collapseStart;impactVisuals.collapse(b,b.collapseLevel,-t-9*t*t);}
   const workStart=performance.now();let collapsesThisFrame=0;
-  const prepStart=performance.now();for(const [b,actions] of urgent){if(!b.active&&!servicePreparation(b,prepStart+1.25))break;if(activate(b)){let applied=0;while(actions.length&&(applied===0||performance.now()<prepStart+2)){actions.shift()();applied++;}if(!actions.length){b.pendingCuts=null;urgent.delete(b);}}if(performance.now()-prepStart>=2)break;}stats.urgentPreparationMs=performance.now()-prepStart;stats.pendingPreparations=urgent.size;
+  serviceUrgent(player);
 
   for(const event of pressure)event.delay-=dt;const ready=pressure.findIndex(event=>event.delay<=0);if(ready>=0){const event=pressure.splice(ready,1)[0];strike(event.b,event.point,event.velocity,event.profile);stats.shockwaveHits=(stats.shockwaveHits||0)+1;}
   // Collision openings are immediate. Geometry and secondary collapses are staged,
   // rather than rebuilding every destabilized tower during the same frame.
   for(const event of pending)event.delay-=dt;
-  for(let i=0;i<pending.length;){const event=pending[i];if(event.delay>0){i++;continue;}if(collapsesThisFrame>=(mobile?1:2)||collapsesThisFrame&&performance.now()-workStart>3)break;if(!event.b.detaching){event.b.detaching=true;visualJobs.unshift((function*(){yield* detach(event.b,event.level,event.topOnly,event.velocity,event.loose,event.lean);event.b.detaching=false;})());}pending.splice(i,1);collapsesThisFrame++;}
+  for(let i=0;i<pending.length;){const event=pending[i];if(event.delay>0){i++;continue;}if(collapsesThisFrame>=(mobile?1:2)||collapsesThisFrame&&performance.now()-workStart>3)break;if(!event.b.detaching){event.b.detaching=true;enqueueVisual(event.b,(function*(){yield* detach(event.b,event.level,event.topOnly,event.velocity,event.loose,event.lean);event.b.detaching=false;})(),2);}pending.splice(i,1);collapsesThisFrame++;}
   stats.pendingCollapses=pending.length;stats.collapsesThisFrame=collapsesThisFrame;
 
   for(let i=rings.length-1;i>=0;i--){const r=rings[i];r.age+=dt;if(r.age>.45){r.mesh.material.dispose();dispose(r.mesh);rings.splice(i,1);continue;}r.mesh.scale.setScalar(1+r.radius*r.age*5);r.mesh.material.opacity=.4*(1-r.age/.45);}
@@ -475,10 +534,28 @@ export function createDestruction(scene,world,{concrete,roofmat,mobile=false,cam
   stats.activeBuildings=active.size;
   const rebuildStart=performance.now();stats.rebuiltThisFrame=0;stats.rebuiltCells=0;
   // Immediate facade masks keep impact feedback independent of this queue.
-  if(dirty.size){const b=dirty.values().next().value;dirty.delete(b);if(!b.rebuilding){b.rebuilding=true;visualJobs.push((function*(){yield* rebuildBand(b);b.rebuilding=false;if(b.dirtyBands?.size)dirty.add(b);})());}}
-  let units=0;while(visualJobs.length&&units++<96&&performance.now()-rebuildStart<1.5){const next=visualJobs[0].next();if(next.done){visualJobs.shift();stats.rebuiltThisFrame++;}}
+  const nextDirty=[...dirty].filter(b=>!b.rebuilding).sort((a,b)=>nearScore(a,player)-nearScore(b,player));
+  for(const b of nextDirty.slice(0,mobile?2:3)){
+   dirty.delete(b);b.rebuilding=true;
+   enqueueVisual(b,(function*(){yield* rebuildBand(b,player);b.rebuilding=false;if(b.dirtyBands?.size)dirty.add(b);})(),1);
+  }
+  const visualDeadline=rebuildStart+(mobile?1.55:2.0);
+  const rank=(job)=>nearScore(job.b,player)/(1+job.priority)-(turn-job.frame)*900;
+  visualJobs.sort((a,b)=>rank(a)-rank(b));
+  let units=0;
+  while(visualJobs.length&&units<(mobile?220:320)&&performance.now()<visualDeadline){
+   const job=visualJobs.shift(),slice=Math.min(visualDeadline,performance.now()+.52);
+   let done=false,jobUnits=0;
+   do{done=job.work.next().done;units++;}while(!done&&++jobUnits<40&&units<(mobile?220:320)&&performance.now()<slice);
+   if(done){job.b.visualWork--;stats.rebuiltThisFrame++;}
+   else visualJobs.push(job);
+  }
   stats.pendingVisualJobs=visualJobs.length;
-  if(!visualJobs.length&&!urgent.size&&!pending.length&&!dirty.size)for(const b of active)if(impactVisuals.has(b))impactVisuals.retire(b);
+  // Release temporary shaders and shell geometry as each building finishes,
+  // without waiting for the last tower on the far side of town.
+  for(const b of active)if(impactVisuals.has(b)&&!urgent.has(b)&&!b.pending&&!b.detaching&&!b.rebuilding&&!b.visualWork&&!b.dirtyBands?.size)impactVisuals.retire(b);
+  impactVisuals.serviceShells(player,mobile);
+
   stats.pendingRenderBands=[...dirty].reduce((n,b)=>n+b.dirtyBands.size,0);stats.rebuildMs=performance.now()-rebuildStart;stats.rebuildPeakMs=Math.max(stats.rebuildPeakMs||0,stats.rebuildMs);
   let live=0;for(const d of debris){d.age+=dt;if(d.age<=d.surface.life)debris[live++]=d;}debris.length=live;
   let queries=0,nearLimit=mobile?85:145;
@@ -517,7 +594,7 @@ export function createDestruction(scene,world,{concrete,roofmat,mobile=false,cam
  function upload(attribute,count){attribute.clearUpdateRanges();if(count){attribute.addUpdateRange(0,count);attribute.needsUpdate=true;}}
  function reset(){
   for(const [b] of prepared){impactVisuals.dispose(b);for(const r of b.ranges){if(r.originalPositions){const p=r.b.geometry.attributes.position;p.array.set(r.originalPositions,r.start*3);p.addUpdateRange(r.start*3,(r.end-r.start)*3);p.needsUpdate=true;}}world.removeFragments(b);clearRenderBands(b);b.cells=b.layers=b.supportLayers=null;b.pendingCuts=null;b.detaching=b.rebuilding=false;for(const r of b.ranges)delete r.originalPositions;}prepared.clear();preparationTargets=[];preparationClock=1;
-  urgent.clear();visualJobs.length=0;pending.length=waves.length=pressure.length=0;stats.pendingCollapses=stats.collapsesThisFrame=stats.pendingPreparations=stats.pendingVisualJobs=stats.pendingRenderBands=0;
+  urgent.clear();urgentTicket=turn=0;visualJobs.length=0;pending.length=waves.length=pressure.length=0;stats.pendingCollapses=stats.collapsesThisFrame=stats.pendingPreparations=stats.pendingVisualJobs=stats.pendingRenderBands=0;
   for(const f of falling)dispose(f.mesh);falling.length=0;world.setHeroSections([]);stats.heroColliders=0;
   for(const r of rings){r.mesh.material.dispose();dispose(r.mesh);}rings.length=0;
   for(const b of [...active])restore(b);
